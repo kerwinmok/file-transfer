@@ -158,3 +158,62 @@ fn is_reserved(stem: &str) -> bool {
     };
     matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL") || numbered("COM") || numbered("LPT")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn cleans_names() {
+        assert_eq!(clean_name("IMG_0001.JPG"), "IMG_0001.JPG");
+        assert_eq!(clean_name("../../evil.exe"), "evil.exe");
+        assert_eq!(clean_name("C:\\Windows\\win.ini"), "win.ini");
+        assert_eq!(clean_name("notes.txt:hidden"), "notes.txt_hidden");
+        assert_eq!(clean_name("what?.pdf. . "), "what_.pdf");
+        assert_eq!(clean_name(".."), "file");
+        assert_eq!(clean_name(""), "file");
+        assert_eq!(clean_name("con.txt"), "_con.txt");
+        assert_eq!(clean_name("com1"), "_com1");
+        assert_eq!(clean_name("照片 🎉.png"), "照片 🎉.png");
+        let long = clean_name(&format!("{}.mp4", "a".repeat(500)));
+        assert_eq!(long.len(), MAX_NAME_LEN);
+        assert!(long.ends_with(".mp4"));
+    }
+
+    #[test]
+    fn never_replaces_an_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().into()).unwrap();
+        fs::create_dir(dir.path().join("a (1).tar")).unwrap();
+        for (id, text) in [("one", "first"), ("two", "second")] {
+            let (mut file, len) = store.open_partial(id).unwrap();
+            assert_eq!(len, 0);
+            file.write_all(text.as_bytes()).unwrap();
+            drop(file);
+            store.finish(id, "a.tar", 1_600_000_000_000).unwrap();
+        }
+        let read = |name| fs::read_to_string(dir.path().join(name)).unwrap();
+        assert_eq!(read("a.tar"), "first");
+        assert_eq!(read("a (2).tar"), "second");
+        let modified = fs::metadata(dir.path().join("a.tar"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert_eq!(modified, UNIX_EPOCH + Duration::from_secs(1_600_000_000));
+    }
+
+    #[test]
+    fn only_removes_old_partials() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().into()).unwrap();
+        let (old, _) = store.open_partial("old").unwrap();
+        old.set_modified(SystemTime::now() - KEEP_PARTIAL * 2)
+            .unwrap();
+        store.open_partial("new").unwrap();
+        drop(old);
+        store.remove_stale();
+        assert!(!store.partial_path("old").exists());
+        assert!(store.partial_path("new").exists());
+    }
+}
