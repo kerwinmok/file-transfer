@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>File transfer</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <h1>Send files to your PC</h1>
+  <p id="connection" class="connection" role="status">Connecting…</p>
+</header>
+
+<main>
+  <ul id="files" aria-label="Files"></ul>
+  <p id="hint" class="hint">Photos, videos, documents, anything. There's no size limit.</p>
+</main>
+
+<footer>
+  <p id="summary" class="summary" hidden></p>
+  <label id="choose" class="choose">
+    Choose files
+    <input id="picker" type="file" multiple>
+  </label>
+</footer>
+
+<template id="row">
+  <li>
+    <div class="line">
+      <span class="name"></span>
+      <button class="action" type="button"></button>
+    </div>
+    <progress max="1" value="0"></progress>
+    <p class="detail"></p>
+  </li>
+</template>
+
+<script src="app.js"></script>
+</body>
+</html>
