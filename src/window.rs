@@ -231,6 +231,34 @@ impl Window {
             },
         );
     }
+
+    /// Asks before closing would cut off a transfer.
+    fn handle_closing(&mut self, ctx: &Context) {
+        let closing = ctx.input(|input| input.viewport().close_requested());
+        if closing && !self.confirm_close && self.app.transfers.any_moving() {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.confirm_close = true;
+        }
+        if !self.confirm_close {
+            return;
+        }
+        let modal = Modal::new(egui::Id::unique("close")).show(ctx, |ui| {
+            ui.set_width(320.0);
+            ui.heading("Files are still arriving");
+            ui.label("If you close now, choose the same file on your phone next time to pick up where it stopped.");
+            ui.horizontal(|ui| {
+                let keep = ui.button("Keep receiving").clicked();
+                if ui.button("Close anyway").clicked() {
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                }
+                keep
+            })
+            .inner
+        });
+        if modal.inner || modal.should_close() {
+            self.confirm_close = false;
+        }
+    }
 }
 
 impl eframe::App for Window {
@@ -246,6 +274,7 @@ impl eframe::App for Window {
         CentralPanel::default()
             .frame(margin)
             .show(ui, |ui| self.files_panel(ui));
+        self.handle_closing(&ctx);
 
         let moving = self.app.transfers.any_moving();
         ctx.request_repaint_after(Duration::from_millis(if moving { 100 } else { 500 }));
