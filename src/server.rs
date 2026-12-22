@@ -60,7 +60,7 @@ fn router(app: Arc<App>) -> Router {
     let api = Router::new()
         .route("/hello", get(hello))
         .route("/uploads", post(start))
-        .route("/uploads/{id}", get(progress))
+        .route("/uploads/{id}", put(receive).get(progress))
         .route_layer(middleware::from_fn_with_state(app.clone(), require_key));
     Router::new().nest("/api", api).with_state(app)
 }
@@ -195,6 +195,64 @@ async fn progress(
         Status::Receiving | Status::Done(_) => Ok(Progress::of(&transfer)),
         Status::Cancelled | Status::Failed(_) => Err(not_found()),
     }
+}
+
+#[derive(Deserialize)]
+struct Offset {
+    offset: u64,
+}
+
+/// Adds one piece to the file. Whatever arrives before a dropped connection
+/// is kept, and a newer request for the same file takes over from this one.
+async fn receive(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+    Query(Offset { offset }): Query<Offset>,
+    body: Body,
+) -> Result<Response, Failure> {
+    let transfer = app.transfers.find(&id).ok_or_else(not_found)?;
+    let mine = transfer.take_turn();
+    let mut turn = transfer.turn.subscribe();
+    let _writing = transfer.writing.lock().await;
+    match transfer.status() {
+        Status::Receiving => {}
+        Status::Done(_) => return Ok(Progress::of(&transfer).into_response()),
+        Status::Cancelled | Status::Failed(_) => return Err(not_found()),
+    }
+
+    let opened = block_in_place(|| app.store.open_partial(&id)).map_err(Failure::from);
+    let (mut file, mut len) = note_failure(&transfer, opened)?;
+    transfer.set_received(len);
+    if offset != len {
+        return Ok((StatusCode::CONFLICT, Progress::of(&transfer)).into_response());
+    }
+
+    let mut pieces = body.into_data_stream();
+    loop {
+        let piece = tokio::select! {
+            _ = turn.wait_for(|turn| *turn != mine) => {
+                return Ok((StatusCode::CONFLICT, Progress::of(&transfer)).into_response());
+            }
+            piece = pieces.next() => piece,
+        };
+        let Some(piece) = piece else { break };
+        let piece = piece.map_err(|e| Failure(StatusCode::BAD_REQUEST, e.to_string()))?;
+        if len + piece.len() as u64 > transfer.size {
+            return Err(Failure(
+                StatusCode::BAD_REQUEST,
+                "more data than the file's size".into(),
+            ));
+        }
+        let written = block_in_place(|| file.write_all(&piece)).map_err(Failure::from);
+        note_failure(&transfer, written)?;
+        len += piece.len() as u64;
+        transfer.set_received(len);
+        app.transfers.phone_seen();
+    }
+    drop(file);
+    let finished = block_in_place(|| finish_if_complete(&app, &transfer));
+    note_failure(&transfer, finished)?;
+    Ok(Progress::of(&transfer).into_response())
 }
 
 fn finish_if_complete(app: &App, transfer: &Transfer) -> Result<(), Failure> {
