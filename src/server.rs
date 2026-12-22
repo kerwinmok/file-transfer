@@ -59,6 +59,8 @@ pub async fn serve(app: Arc<App>, listener: TcpListener) -> io::Result<()> {
 fn router(app: Arc<App>) -> Router {
     let api = Router::new()
         .route("/hello", get(hello))
+        .route("/uploads", post(start))
+        .route("/uploads/{id}", get(progress))
         .route_layer(middleware::from_fn_with_state(app.clone(), require_key));
     Router::new().nest("/api", api).with_state(app)
 }
@@ -121,4 +123,94 @@ fn not_found() -> Failure {
 
 async fn hello() -> StatusCode {
     StatusCode::NO_CONTENT
+}
+
+#[derive(Deserialize)]
+struct NewUpload {
+    /// Random id the phone keeps, so two phones never share an upload.
+    device: String,
+    name: String,
+    size: u64,
+    modified: u64,
+}
+
+impl NewUpload {
+    /// The same file from the same phone always gets the same id, which is
+    /// what lets it resume after the page or the app was closed.
+    fn id(&self) -> String {
+        let text = serde_json::json!([self.device, self.name, self.size, self.modified]);
+        hex(&Sha256::digest(text.to_string().as_bytes())[..16])
+    }
+}
+
+#[derive(Serialize)]
+struct Progress {
+    id: String,
+    received: u64,
+    done: bool,
+}
+
+impl Progress {
+    fn of(transfer: &Transfer) -> Json<Self> {
+        Json(Self {
+            id: transfer.id.clone(),
+            received: transfer.received(),
+            done: matches!(transfer.status(), Status::Done(_)),
+        })
+    }
+}
+
+async fn start(
+    State(app): State<Arc<App>>,
+    Json(new): Json<NewUpload>,
+) -> Result<Json<Progress>, Failure> {
+    let transfer =
+        app.transfers
+            .resume_or_add(Transfer::new(new.id(), new.name, new.size, new.modified));
+    transfer.take_turn();
+    let _writing = transfer.writing.lock().await;
+    if transfer.status() != Status::Receiving {
+        // it finished or was cancelled while waiting for the lock
+        return Ok(Progress::of(&transfer));
+    }
+    let result = block_in_place(|| {
+        let (_, len) = app.store.open_partial(&transfer.id)?;
+        transfer.set_received(len);
+        let needed = transfer.size.saturating_sub(len);
+        if needed > 0 && app.store.free_space()? < needed.saturating_add(SPARE_SPACE) {
+            return Err(disk_full());
+        }
+        finish_if_complete(&app, &transfer)
+    });
+    note_failure(&transfer, result)?;
+    Ok(Progress::of(&transfer))
+}
+
+async fn progress(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+) -> Result<Json<Progress>, Failure> {
+    let transfer = app.transfers.find(&id).ok_or_else(not_found)?;
+    match transfer.status() {
+        Status::Receiving | Status::Done(_) => Ok(Progress::of(&transfer)),
+        Status::Cancelled | Status::Failed(_) => Err(not_found()),
+    }
+}
+
+fn finish_if_complete(app: &App, transfer: &Transfer) -> Result<(), Failure> {
+    if transfer.received() == transfer.size {
+        let path = app
+            .store
+            .finish(&transfer.id, &transfer.name, transfer.modified_ms)?;
+        transfer.set_status(Status::Done(path));
+    }
+    Ok(())
+}
+
+/// Shows a failure in the window too, not just on the phone.
+fn note_failure<T>(transfer: &Transfer, result: Result<T, Failure>) -> Result<T, Failure> {
+    if let Err(Failure(_, message)) = &result {
+        transfer.set_status(Status::Failed(message.clone()));
+    }
+    result
 }
