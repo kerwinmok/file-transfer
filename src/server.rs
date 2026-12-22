@@ -286,3 +286,6 @@ fn note_failure<T>(transfer: &Transfer, result: Result<T, Failure>) -> Result<T,
     }
     result
 }
+
+#[cfg(test)]
+mod tests;
