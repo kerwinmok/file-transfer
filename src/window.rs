@@ -182,6 +182,55 @@ impl Window {
             }
         });
     }
+
+    fn files_panel(&self, ui: &mut Ui) {
+        let transfers = self.app.transfers.all();
+        ui.horizontal(|ui| {
+            ui.heading("Files");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("Open folder").clicked() {
+                    // explorer opens on its own, there's nothing to wait for
+                    let _ = Command::new("explorer")
+                        .arg(self.app.store.folder())
+                        .spawn();
+                }
+                let any_finished = transfers.iter().any(|t| t.status() != Status::Receiving);
+                if ui
+                    .add_enabled(any_finished, Button::new("Clear finished"))
+                    .clicked()
+                {
+                    self.app.transfers.clear_finished();
+                }
+            });
+        });
+        if transfers.is_empty() {
+            ui.add_space(8.0);
+            ui.label(format!(
+                "Files you send are saved in {}",
+                self.app.store.folder().display()
+            ));
+            return;
+        }
+        ScrollArea::vertical().auto_shrink(false).show_rows(
+            ui,
+            ROW_HEIGHT,
+            transfers.len(),
+            |ui, visible| {
+                for transfer in transfers
+                    .iter()
+                    .rev()
+                    .skip(visible.start)
+                    .take(visible.len())
+                {
+                    let size = vec2(ui.available_width(), ROW_HEIGHT);
+                    ui.allocate_ui_with_layout(size, Layout::top_down(Align::Min), |ui| {
+                        ui.set_min_size(size);
+                        file_row(ui, transfer);
+                    });
+                }
+            },
+        );
+    }
 }
 
 impl eframe::App for Window {
@@ -196,7 +245,7 @@ impl eframe::App for Window {
             .show(ui, |ui| self.connect_panel(ui));
         CentralPanel::default()
             .frame(margin)
-            .show(ui, |ui| ui.heading("Files"));
+            .show(ui, |ui| self.files_panel(ui));
 
         let moving = self.app.transfers.any_moving();
         ctx.request_repaint_after(Duration::from_millis(if moving { 100 } else { 500 }));
@@ -207,10 +256,75 @@ fn describe(address: &Address) -> String {
     format!("{} ({})", address.ip, address.name)
 }
 
+fn file_row(ui: &mut Ui, transfer: &Transfer) {
+    let (received, size) = (transfer.received(), transfer.size);
+    let (detail, color) = match transfer.status() {
+        Status::Done(_) => (format!("{}, saved", format_size(size)), good(ui)),
+        Status::Cancelled => ("Cancelled".into(), ui.visuals().weak_text_color()),
+        Status::Failed(problem) => (problem, ui.visuals().error_fg_color),
+        Status::Receiving => {
+            let paused = if transfer.is_moving() {
+                ""
+            } else {
+                "Paused at "
+            };
+            let text = format!("{paused}{} of {}", format_size(received), format_size(size));
+            (text, ui.visuals().text_color())
+        }
+    };
+    // the saved name can differ from the original when it was already taken
+    let name = match transfer.status() {
+        Status::Done(path) => path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned()),
+        _ => None,
+    };
+    let name = name.unwrap_or_else(|| transfer.name.clone());
+    ui.add(Label::new(RichText::new(name).strong()).truncate());
+    if transfer.status() == Status::Receiving {
+        ui.horizontal(|ui| {
+            let fraction = received as f32 / size.max(1) as f32;
+            ui.add(
+                ProgressBar::new(fraction)
+                    .desired_width(ui.available_width() * 0.45)
+                    .desired_height(8.0),
+            );
+            ui.add(Label::new(RichText::new(detail).color(color)).truncate());
+        });
+    } else {
+        ui.add(Label::new(RichText::new(detail).color(color)).truncate());
+    }
+}
+
 fn good(ui: &Ui) -> Color32 {
     if ui.visuals().dark_mode {
         Color32::from_rgb(0x6f, 0xce, 0x98)
     } else {
         Color32::from_rgb(0x1a, 0x7a, 0x45)
+    }
+}
+
+fn format_size(bytes: u64) -> String {
+    let units = ["B", "KB", "MB", "GB", "TB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1000.0 && unit < units.len() - 1 {
+        value /= 1000.0;
+        unit += 1;
+    }
+    let decimals = usize::from(unit > 1 && value < 100.0);
+    format!("{value:.decimals$} {}", units[unit])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_sizes() {
+        assert_eq!(format_size(0), "0 B");
+        assert_eq!(format_size(1_500), "2 KB");
+        assert_eq!(format_size(4_250_000), "4.2 MB");
+        assert_eq!(format_size(50_000_000_000), "50.0 GB");
     }
 }
