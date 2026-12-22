@@ -30,7 +30,7 @@ mod tests {
         let link = "http://192.168.100.200:8765/#k=AbCdEf0123456789AbCdEf0123456789";
         let image = render(link);
         let scale = 6;
-        let side = image.size()[0];
+        let side = image.resolution()[0];
         let mut scan =
             rqrr::PreparedImage::prepare_from_greyscale(side * scale, side * scale, |x, y| {
                 image[(x / scale, y / scale)].r()
