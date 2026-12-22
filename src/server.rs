@@ -60,7 +60,7 @@ fn router(app: Arc<App>) -> Router {
     let api = Router::new()
         .route("/hello", get(hello))
         .route("/uploads", post(start))
-        .route("/uploads/{id}", put(receive).get(progress))
+        .route("/uploads/{id}", put(receive).get(progress).delete(cancel))
         .route_layer(middleware::from_fn_with_state(app.clone(), require_key));
     Router::new().nest("/api", api).with_state(app)
 }
@@ -253,6 +253,20 @@ async fn receive(
     let finished = block_in_place(|| finish_if_complete(&app, &transfer));
     note_failure(&transfer, finished)?;
     Ok(Progress::of(&transfer).into_response())
+}
+
+async fn cancel(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, Failure> {
+    let transfer = app.transfers.find(&id).ok_or_else(not_found)?;
+    transfer.take_turn();
+    let _writing = transfer.writing.lock().await;
+    if !matches!(transfer.status(), Status::Done(_)) {
+        transfer.set_status(Status::Cancelled);
+        block_in_place(|| app.store.discard(&id))?;
+    }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 fn finish_if_complete(app: &App, transfer: &Transfer) -> Result<(), Failure> {
