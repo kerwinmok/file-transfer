@@ -62,7 +62,36 @@ fn router(app: Arc<App>) -> Router {
         .route("/uploads", post(start))
         .route("/uploads/{id}", put(receive).get(progress).delete(cancel))
         .route_layer(middleware::from_fn_with_state(app.clone(), require_key));
-    Router::new().nest("/api", api).with_state(app)
+    Router::new()
+        .route(
+            "/",
+            get(|| page("text/html", include_str!("../web/index.html"))),
+        )
+        .route(
+            "/style.css",
+            get(|| page("text/css", include_str!("../web/style.css"))),
+        )
+        .route(
+            "/app.js",
+            get(|| page("text/javascript", include_str!("../web/app.js"))),
+        )
+        .nest("/api", api)
+        .with_state(app)
+}
+
+/// The page itself is no secret, so it loads without the key.
+async fn page(kind: &str, content: &'static str) -> impl IntoResponse {
+    let headers = [
+        (header::CONTENT_TYPE, format!("{kind}; charset=utf-8")),
+        (header::CACHE_CONTROL, "no-store".into()),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff".into()),
+        (header::REFERRER_POLICY, "no-referrer".into()),
+        (
+            header::CONTENT_SECURITY_POLICY,
+            "default-src 'self'; img-src data:; frame-ancestors 'none'".into(),
+        ),
+    ];
+    (headers, content)
 }
 
 /// Turns away anyone who didn't scan the code.
