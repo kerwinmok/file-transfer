@@ -7,6 +7,8 @@ use tokio::sync::watch;
 
 /// The phone checks in every few seconds, so this long without a word means it left.
 const PHONE_TIMEOUT: Duration = Duration::from_secs(12);
+/// A transfer that hasn't grown for this long is shown as paused.
+const PAUSED_AFTER: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Status {
@@ -23,6 +25,7 @@ pub struct Transfer {
     pub size: u64,
     pub modified_ms: u64,
     received: AtomicU64,
+    updated: Mutex<Instant>,
     status: Mutex<Status>,
     /// Held while writing, so two requests never write to the same file.
     pub writing: tokio::sync::Mutex<()>,
@@ -38,6 +41,7 @@ impl Transfer {
             size,
             modified_ms,
             received: AtomicU64::new(0),
+            updated: Mutex::new(Instant::now()),
             status: Mutex::new(Status::Receiving),
             writing: tokio::sync::Mutex::new(()),
             turn: watch::Sender::new(0),
@@ -50,6 +54,12 @@ impl Transfer {
 
     pub fn set_received(&self, received: u64) {
         self.received.store(received, Ordering::Relaxed);
+        *self.updated.lock().unwrap() = Instant::now();
+    }
+
+    /// Whether data is arriving right now.
+    pub fn is_moving(&self) -> bool {
+        self.status() == Status::Receiving && self.updated.lock().unwrap().elapsed() < PAUSED_AFTER
     }
 
     pub fn status(&self) -> Status {
@@ -101,6 +111,10 @@ impl Transfers {
         let added = Arc::new(new);
         list.push(added.clone());
         added
+    }
+
+    pub fn any_moving(&self) -> bool {
+        self.list.lock().unwrap().iter().any(|t| t.is_moving())
     }
 
     pub fn clear_finished(&self) {

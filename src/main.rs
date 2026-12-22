@@ -1,4 +1,5 @@
 mod network;
+mod power;
 mod qr;
 mod server;
 mod storage;
