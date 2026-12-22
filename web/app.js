@@ -79,6 +79,86 @@ function request(method, path, { body = null, json = false, signal, onProgress }
   });
 }
 
+function begin(item) {
+  const { name, size, lastModified } = item.file;
+  const modified = Math.max(0, Math.trunc(lastModified || 0));
+  return request("POST", "/api/uploads", {
+    body: JSON.stringify({ device, name, size, modified }),
+    json: true,
+  });
+}
+
+/** Sends one file, picking up again after every dropped connection. */
+async function send(item) {
+  let failures = 0;
+  let unsure = false; // true when the pc may have more than we know about
+  while (!item.stop.signal.aborted) {
+    try {
+      if (!item.id) {
+        const started = await begin(item);
+        item.id = started.id;
+        if (item.stop.signal.aborted) break;
+        if (update(item, started)) return;
+      } else if (unsure) {
+        if (update(item, await request("GET", `/api/uploads/${item.id}`))) return;
+      }
+      unsure = false;
+
+      const from = item.sent;
+      const answer = await request("PUT", `/api/uploads/${item.id}?offset=${from}`, {
+        body: item.file.slice(from, from + PIECE),
+        signal: item.stop.signal,
+        onProgress: (loaded) => {
+          item.sent = Math.min(from + loaded, item.file.size);
+          show(item, "sending");
+        },
+      });
+      failures = 0;
+      if (update(item, answer)) return;
+    } catch (error) {
+      if (item.stop.signal.aborted) break;
+      if (error.status === 401) {
+        linkExpired();
+        return show(item, "failed", "Scan the new code on your PC, then choose this file again");
+      }
+      if (error.status === 404) item.id = null;
+      else if (error.status && error.status !== 409) return show(item, "failed", error.message);
+      else if (!error.status && !(await readable(item))) {
+        return show(item, "failed", "Your phone couldn't read this file. Try choosing it again");
+      }
+      unsure = true;
+      failures += 1;
+      show(item, "waiting");
+      await pause(Math.min(500 * 2 ** (failures - 1), 8_000));
+    }
+  }
+  if (item.id) request("DELETE", `/api/uploads/${item.id}`).catch(() => {});
+}
+
+function update(item, answer) {
+  item.sent = answer.done ? item.file.size : answer.received;
+  show(item, answer.done ? "done" : "sending");
+  return answer.done;
+}
+
+/** Phones can take access to a file away, which looks just like a network error. */
+async function readable(item) {
+  try {
+    await item.file.slice(item.sent, item.sent + 1).arrayBuffer();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Waits, but no longer than until the phone is back online or unlocked. */
+function pause(ms) {
+  return new Promise((resolve) => {
+    wakeUp = resolve;
+    setTimeout(resolve, ms);
+  });
+}
+
 function connection(text, kind) {
   if (page.connection.textContent === text) return;
   page.connection.textContent = text;
