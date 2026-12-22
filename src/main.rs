@@ -1,5 +1,6 @@
 mod network;
 mod qr;
+mod server;
 mod storage;
 mod transfers;
 
