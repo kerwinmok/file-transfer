@@ -159,6 +159,106 @@ function pause(ms) {
   });
 }
 
+async function run() {
+  if (running) return;
+  running = true;
+  let next;
+  while (!expired && (next = items.find((item) => item.state === "queued"))) {
+    show(next, "sending");
+    await send(next);
+  }
+  running = false;
+  summarise();
+}
+
+function add(files) {
+  for (const file of files) {
+    const row = page.row.content.firstElementChild.cloneNode(true);
+    const item = { file, row, sent: 0, id: null, state: "queued", stop: new AbortController() };
+    row.querySelector(".name").textContent = file.name;
+    row.querySelector(".action").addEventListener("click", () => act(item));
+    page.files.append(row);
+    items.push(item);
+    show(item, "queued");
+  }
+  page.hint.hidden = items.length > 0;
+  run();
+}
+
+/** The button on each row cancels it, tries it again or clears it. */
+function act(item) {
+  if (item.state === "failed") {
+    Object.assign(item, { id: null, sent: 0 });
+    show(item, "queued");
+    run();
+    return;
+  }
+  item.stop.abort();
+  wakeUp();
+  item.row.remove();
+  items.splice(items.indexOf(item), 1);
+  page.hint.hidden = items.length > 0;
+  summarise();
+}
+
+function show(item, state, problem) {
+  item.state = state;
+  const { row, file, sent } = item;
+  const detail = {
+    queued: `${size(file.size)}, waiting its turn`,
+    sending: `${size(sent)} of ${size(file.size)}`,
+    waiting: `Paused at ${size(sent)}, reconnecting…`,
+    done: `${size(file.size)}, saved on your PC`,
+    failed: problem,
+  }[state];
+  row.className = state;
+  row.querySelector("progress").value = state === "done" ? 1 : file.size ? sent / file.size : 0;
+  row.querySelector(".detail").textContent = detail;
+  const action = { done: "Clear", failed: "Try again" }[state] ?? "Cancel";
+  const button = row.querySelector(".action");
+  if (button.textContent !== action) {
+    button.textContent = action;
+    button.setAttribute("aria-label", `${action} ${file.name}`);
+  }
+  summarise();
+}
+
+const speed = { at: 0, total: 0, rate: 0 };
+
+/** Bytes per second, smoothed so the number doesn't jump around. */
+function measure(total) {
+  const now = performance.now();
+  const seconds = (now - speed.at) / 1000;
+  if (seconds < 1) return speed.rate;
+  if (seconds > 5 || total < speed.total) speed.rate = 0;
+  else {
+    const latest = (total - speed.total) / seconds;
+    speed.rate = speed.rate ? speed.rate * 0.7 + latest * 0.3 : latest;
+  }
+  Object.assign(speed, { at: now, total });
+  return speed.rate;
+}
+
+function summarise() {
+  const done = items.filter((item) => item.state === "done").length;
+  const active = items.some((item) => ["queued", "sending", "waiting"].includes(item.state));
+  const rate = measure(items.reduce((sum, item) => sum + item.sent, 0));
+  page.summary.hidden = items.length === 0;
+  page.summary.textContent = !active
+    ? `${done} of ${items.length} sent`
+    : `${done} of ${items.length} sent${rate ? `, ${size(rate)}/s` : ""}. Keep this page open and your screen on.`;
+}
+
+function size(bytes) {
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let unit = 0;
+  while (bytes >= 1000 && unit < units.length - 1) {
+    bytes /= 1000;
+    unit += 1;
+  }
+  return `${bytes.toFixed(unit > 1 && bytes < 100 ? 1 : 0)} ${units[unit]}`;
+}
+
 function connection(text, kind) {
   if (page.connection.textContent === text) return;
   page.connection.textContent = text;
@@ -182,5 +282,19 @@ async function checkIn() {
   }
   setTimeout(checkIn, CHECK_IN_EVERY);
 }
+
+page.picker.addEventListener("change", () => {
+  add(Array.from(page.picker.files));
+  page.picker.value = ""; // so the same file can be chosen again
+});
+addEventListener("online", () => wakeUp());
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) wakeUp();
+});
+// scanning a new code while this page is open only changes the part after the #
+addEventListener("hashchange", () => location.reload());
+addEventListener("beforeunload", (event) => {
+  if (running) event.preventDefault();
+});
 
 checkIn();
