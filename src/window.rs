@@ -191,7 +191,7 @@ impl Window {
                 if ui.button("Open folder").clicked() {
                     // explorer opens on its own, there's nothing to wait for
                     let _ = Command::new("explorer")
-                        .arg(self.app.store.folder())
+                        .arg(self.app.store().folder())
                         .spawn();
                 }
                 let any_finished = transfers.iter().any(|t| t.status() != Status::Receiving);
@@ -207,7 +207,7 @@ impl Window {
             ui.add_space(8.0);
             ui.label(format!(
                 "Files you send are saved in {}",
-                self.app.store.folder().display()
+                self.app.store().folder().display()
             ));
             return;
         }

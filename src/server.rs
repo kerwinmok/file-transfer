@@ -1,6 +1,6 @@
 use std::io::{self, Write};
 use std::net::{Ipv4Addr, TcpListener};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use axum::body::Body;
 use axum::extract::{Path, Query, Request, State};
@@ -24,7 +24,7 @@ const SPARE_SPACE: u64 = 200 * 1024 * 1024;
 
 pub struct App {
     pub key: String,
-    pub store: Store,
+    store: RwLock<Arc<Store>>,
     pub transfers: Transfers,
 }
 
@@ -34,9 +34,18 @@ impl App {
         getrandom::fill(&mut bytes).expect("system random numbers are available");
         Self {
             key: hex(&bytes),
-            store,
+            store: RwLock::new(Arc::new(store)),
             transfers: Transfers::default(),
         }
+    }
+
+    /// Where new uploads are saved.
+    pub fn store(&self) -> Arc<Store> {
+        self.store.read().unwrap().clone()
+    }
+
+    pub fn set_store(&self, store: Store) {
+        *self.store.write().unwrap() = Arc::new(store);
     }
 }
 
@@ -193,9 +202,13 @@ async fn start(
     State(app): State<Arc<App>>,
     Json(new): Json<NewUpload>,
 ) -> Result<Json<Progress>, Failure> {
-    let transfer =
-        app.transfers
-            .resume_or_add(Transfer::new(new.id(), new.name, new.size, new.modified));
+    let transfer = app.transfers.resume_or_add(Transfer::new(
+        new.id(),
+        new.name,
+        new.size,
+        new.modified,
+        app.store(),
+    ));
     transfer.take_turn();
     let _writing = transfer.writing.lock().await;
     if transfer.status() != Status::Receiving {
@@ -203,13 +216,13 @@ async fn start(
         return Ok(Progress::of(&transfer));
     }
     let result = block_in_place(|| {
-        let (_, len) = app.store.open_partial(&transfer.id)?;
+        let (_, len) = transfer.store.open_partial(&transfer.id)?;
         transfer.set_received(len);
         let needed = transfer.size.saturating_sub(len);
-        if needed > 0 && app.store.free_space()? < needed.saturating_add(SPARE_SPACE) {
+        if needed > 0 && transfer.store.free_space()? < needed.saturating_add(SPARE_SPACE) {
             return Err(disk_full());
         }
-        finish_if_complete(&app, &transfer)
+        finish_if_complete(&transfer)
     });
     note_failure(&transfer, result)?;
     Ok(Progress::of(&transfer))
@@ -249,7 +262,7 @@ async fn receive(
         Status::Cancelled | Status::Failed(_) => return Err(not_found()),
     }
 
-    let opened = block_in_place(|| app.store.open_partial(&id)).map_err(Failure::from);
+    let opened = block_in_place(|| transfer.store.open_partial(&id)).map_err(Failure::from);
     let (mut file, mut len) = note_failure(&transfer, opened)?;
     transfer.set_received(len);
     if offset != len {
@@ -279,7 +292,7 @@ async fn receive(
         app.transfers.phone_seen();
     }
     drop(file);
-    let finished = block_in_place(|| finish_if_complete(&app, &transfer));
+    let finished = block_in_place(|| finish_if_complete(&transfer));
     note_failure(&transfer, finished)?;
     Ok(Progress::of(&transfer).into_response())
 }
@@ -293,14 +306,14 @@ async fn cancel(
     let _writing = transfer.writing.lock().await;
     if !matches!(transfer.status(), Status::Done(_)) {
         transfer.set_status(Status::Cancelled);
-        block_in_place(|| app.store.discard(&id))?;
+        block_in_place(|| transfer.store.discard(&id))?;
     }
     Ok(StatusCode::NO_CONTENT)
 }
 
-fn finish_if_complete(app: &App, transfer: &Transfer) -> Result<(), Failure> {
+fn finish_if_complete(transfer: &Transfer) -> Result<(), Failure> {
     if transfer.received() == transfer.size {
-        let path = app
+        let path = transfer
             .store
             .finish(&transfer.id, &transfer.name, transfer.modified_ms)?;
         transfer.set_status(Status::Done(path));
