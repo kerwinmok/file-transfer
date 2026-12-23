@@ -20,6 +20,7 @@ use crate::security;
 use crate::settings::Settings;
 use crate::storage::Store;
 use crate::transfers::{Status, Transfer};
+use crate::tunnel::{State, Tunnel};
 
 const REFRESH_ADDRESSES: Duration = Duration::from_secs(3);
 const QR_SIZE: f32 = 264.0;
@@ -29,6 +30,7 @@ const ROW_HEIGHT: f32 = 58.0;
 pub struct Started {
     pub app: Arc<App>,
     pub port: u16,
+    pub tunnel: Tunnel,
     pub settings: Settings,
     /// Something that went wrong but didn't stop the app.
     pub notice: Option<String>,
@@ -101,6 +103,7 @@ impl eframe::App for Problem {
 struct Window {
     app: Arc<App>,
     port: u16,
+    tunnel: Tunnel,
     addresses: Vec<Address>,
     checked_addresses: Instant,
     /// The address picked by hand, if any.
@@ -121,6 +124,7 @@ impl Window {
         Self {
             app: started.app,
             port: started.port,
+            tunnel: started.tunnel,
             addresses: network::local_addresses(),
             checked_addresses: Instant::now(),
             picked: None,
@@ -162,34 +166,63 @@ impl Window {
 
     fn connect_panel(&mut self, ui: &mut Ui) {
         ui.heading("Scan with your phone");
+        let tunnel = self.tunnel.state();
+        match &tunnel {
+            State::On(link) => {
+                self.code_card(ui, link);
+                self.connection_status(
+                    ui,
+                    "Works from any network. Only the first phone to scan this code can use it.",
+                );
+                self.copy_button(ui, link);
+            }
+            State::Starting => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Getting a temporary link from Cloudflare…");
+                });
+            }
+            _ => self.local_connection(ui),
+        }
+
+        ui.separator();
+        let mut on = matches!(tunnel, State::On(_) | State::Starting);
+        if ui.checkbox(&mut on, "Send from anywhere").changed() {
+            if on {
+                self.tunnel.start();
+            } else {
+                self.tunnel.stop();
+            }
+        }
+        match tunnel {
+            State::Off => {
+                ui.label("Lets a phone on another network send files here, through Cloudflare.");
+            }
+            State::Starting | State::On(_) => {
+                ui.label("Turns off after 10 minutes without uploads, or when you close the app.");
+            }
+            State::Stopped(reason) => {
+                ui.label(reason);
+            }
+            State::NotInstalled => {
+                ui.label("This needs Cloudflare's free cloudflared program.");
+                if ui.button("Install it").clicked() {
+                    self.notice = install_cloudflared().err().map(|e| {
+                        format!("The installer didn't start: {e}. You can get cloudflared from cloudflare.com.")
+                    });
+                }
+            }
+        }
+    }
+
+    fn local_connection(&mut self, ui: &mut Ui) {
         let Some(address) = self.address() else {
             ui.label("This PC isn't connected to a network. Connect it to your router and the code will show up here.");
             return;
         };
         let link = format!("http://{}:{}/#k={}", address.ip, self.port, self.app.key);
-        let texture = self.code(ui.ctx(), &link);
-        // whole pixels per module keep every square the same size
-        let modules = texture.resolution()[0] as f32;
-        let scale = ui.pixels_per_point();
-        let side = (QR_SIZE * scale / modules).round() * modules / scale;
-        Frame::new()
-            .fill(Color32::WHITE)
-            .corner_radius(10)
-            .inner_margin(4)
-            .show(ui, |ui| {
-                ui.add(
-                    Image::new(&texture)
-                        .fit_to_exact_size(vec2(side, side))
-                        .alt_text("QR code with the upload link"),
-                );
-            });
-
-        if self.app.transfers.phone_connected() {
-            ui.label(RichText::new("Phone connected").color(good(ui)).strong());
-        } else {
-            ui.label("Your phone needs to be on the same network as this PC.");
-        }
-
+        self.code_card(ui, &link);
+        self.connection_status(ui, "Your phone needs to be on the same network as this PC.");
         ui.horizontal(|ui| {
             if self.addresses.len() > 1 {
                 ComboBox::from_id_salt("address")
@@ -207,10 +240,41 @@ impl Window {
                     .response
                     .on_hover_text("Try another one if your phone can't open the page");
             }
-            if ui.button("Copy link").clicked() {
-                ui.ctx().copy_text(link);
-            }
+            self.copy_button(ui, &link);
         });
+    }
+
+    fn code_card(&mut self, ui: &mut Ui, link: &str) {
+        let texture = self.code(ui.ctx(), link);
+        // whole pixels per module keep every square the same size
+        let modules = texture.resolution()[0] as f32;
+        let scale = ui.pixels_per_point();
+        let side = (QR_SIZE * scale / modules).round() * modules / scale;
+        Frame::new()
+            .fill(Color32::WHITE)
+            .corner_radius(10)
+            .inner_margin(4)
+            .show(ui, |ui| {
+                ui.add(
+                    Image::new(&texture)
+                        .fit_to_exact_size(vec2(side, side))
+                        .alt_text("QR code with the upload link"),
+                );
+            });
+    }
+
+    fn connection_status(&self, ui: &mut Ui, otherwise: &str) {
+        if self.app.transfers.phone_connected() {
+            ui.label(RichText::new("Phone connected").color(good(ui)).strong());
+        } else {
+            ui.label(otherwise);
+        }
+    }
+
+    fn copy_button(&self, ui: &mut Ui, link: &str) {
+        if ui.button("Copy link").clicked() {
+            ui.ctx().copy_text(link.into());
+        }
     }
 
     /// Opens the folder dialog on its own thread so files keep arriving and
@@ -420,6 +484,16 @@ impl eframe::App for Window {
         let moving = self.app.transfers.any_moving();
         ctx.request_repaint_after(Duration::from_millis(if moving { 100 } else { 500 }));
     }
+}
+
+/// Opens the installer in its own window, so its terms and questions are
+/// answered by whoever is at the pc.
+fn install_cloudflared() -> io::Result<()> {
+    Command::new("cmd")
+        .args(["/c", "start", "Install cloudflared", "winget", "install"])
+        .args(["--id", "Cloudflare.cloudflared", "--exact"])
+        .spawn()
+        .map(|_| ())
 }
 
 fn describe(address: &Address) -> String {
