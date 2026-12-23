@@ -74,4 +74,4 @@ cargo run --release
 cargo test
 ```
 
-pushing a tag such as `v1.0.1` makes github build the exe and publish it as a release.
+to publish a release, raise the version in `Cargo.toml`, then open [the release page under actions](https://github.com/kerwinmok/file-transfer/actions/workflows/release.yml) and press **run workflow**. github runs the tests, builds the exe and publishes it. pushing a tag such as `v1.0.2` does the same.

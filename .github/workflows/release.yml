@@ -1,7 +1,9 @@
-# builds the exe and publishes it whenever a version tag is pushed
+# builds the exe and publishes it. starts from the run workflow button on
+# github, which uses the version in Cargo.toml, or when a version tag is pushed
 name: release
 
 on:
+  workflow_dispatch:
   push:
     tags: ["v*"]
 
@@ -11,20 +13,35 @@ permissions:
 jobs:
   windows:
     runs-on: windows-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v5
+      - name: pick the version
+        shell: bash
+        run: |
+          tag="v$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)"
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            tag="$GITHUB_REF_NAME"
+          elif [ "$GITHUB_REF_NAME" != main ]; then
+            echo "::error::choose the main branch to make a release"
+            exit 1
+          elif git ls-remote --exit-code --tags origin "refs/tags/$tag"; then
+            echo "::error::$tag is already out. raise the version in Cargo.toml first"
+            exit 1
+          fi
+          echo "TAG=$tag" >> "$GITHUB_ENV"
       - run: rustup toolchain install stable --profile minimal
       - run: cargo test --locked
       - run: cargo build --release --locked
       - name: publish
         shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
           cd target/release
           sha256sum file-transfer.exe > file-transfer.exe.sha256
-          gh release create "$GITHUB_REF_NAME" \
+          gh release create "$TAG" \
             file-transfer.exe file-transfer.exe.sha256 \
             --repo "$GITHUB_REPOSITORY" \
-            --title "file transfer $GITHUB_REF_NAME" \
+            --target "$GITHUB_SHA" \
+            --title "file transfer $TAG" \
             --notes-file "$GITHUB_WORKSPACE/.github/release-notes.md"
