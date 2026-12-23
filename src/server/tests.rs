@@ -69,9 +69,7 @@ impl Pc {
     }
 
     fn partials(&self) -> usize {
-        fs::read_dir(self.folder.path().join(".partial"))
-            .unwrap()
-            .count()
+        fs::read_dir(self.folder.path().join(".partial")).map_or(0, Iterator::count)
     }
 }
 

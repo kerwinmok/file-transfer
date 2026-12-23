@@ -1,6 +1,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Unfinished uploads nobody came back to are removed after this long.
@@ -12,15 +13,35 @@ const MAX_NAME_LEN: usize = 180;
 pub struct Store {
     folder: PathBuf,
     partial: PathBuf,
+    /// Held while the subfolder is made or removed, since it only exists
+    /// while there's something in it.
+    subfolder: Mutex<()>,
 }
 
 impl Store {
     pub fn open(folder: PathBuf) -> io::Result<Self> {
         let partial = folder.join(".partial");
+        // making the subfolder also checks that files can be saved here
         fs::create_dir_all(&partial)?;
-        let store = Self { folder, partial };
+        let store = Self {
+            folder,
+            partial,
+            subfolder: Mutex::new(()),
+        };
         store.remove_stale();
+        store.remove_empty_subfolder();
         Ok(store)
+    }
+
+    /// Whether any unfinished uploads are waiting in this folder.
+    pub fn has_partials(&self) -> bool {
+        self.partial.exists()
+    }
+
+    fn remove_empty_subfolder(&self) {
+        let _changing = self.subfolder.lock().unwrap();
+        // fails when something is in there, which is the point
+        let _ = fs::remove_dir(&self.partial);
     }
 
     pub fn folder(&self) -> &Path {
@@ -37,6 +58,8 @@ impl Store {
 
     /// Opens an unfinished upload for adding to, along with its length so far.
     pub fn open_partial(&self, id: &str) -> io::Result<(File, u64)> {
+        let _changing = self.subfolder.lock().unwrap();
+        fs::create_dir_all(&self.partial)?;
         let file = OpenOptions::new()
             .create(true)
             .append(true)
@@ -47,9 +70,11 @@ impl Store {
 
     pub fn discard(&self, id: &str) -> io::Result<()> {
         match fs::remove_file(self.partial_path(id)) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-            _ => Ok(()),
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
         }
+        self.remove_empty_subfolder();
+        Ok(())
     }
 
     /// Moves a complete upload to its real name without replacing anything.
@@ -68,6 +93,7 @@ impl Store {
             let _ = fs::remove_file(&target);
             return Err(e);
         }
+        self.remove_empty_subfolder();
         Ok(target)
     }
 
@@ -215,5 +241,19 @@ mod tests {
         store.remove_stale();
         assert!(!store.partial_path("old").exists());
         assert!(store.partial_path("new").exists());
+    }
+
+    #[test]
+    fn leaves_nothing_extra_in_the_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().into()).unwrap();
+        assert!(!store.has_partials());
+        store.open_partial("one").unwrap();
+        store.open_partial("two").unwrap();
+        store.finish("one", "a.txt", 0).unwrap();
+        assert!(store.has_partials());
+        store.discard("two").unwrap();
+        assert!(!store.has_partials());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 }
