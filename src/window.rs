@@ -1,6 +1,10 @@
 use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
@@ -12,14 +16,29 @@ use eframe::egui::{
 use crate::network::{self, Address};
 use crate::qr;
 use crate::server::App;
+use crate::settings::Settings;
+use crate::storage::Store;
 use crate::transfers::{Status, Transfer};
 
 const REFRESH_ADDRESSES: Duration = Duration::from_secs(3);
 const QR_SIZE: f32 = 264.0;
 const ROW_HEIGHT: f32 = 58.0;
 
+/// Everything the window needs once files can be received.
+pub struct Started {
+    pub app: Arc<App>,
+    pub port: u16,
+    pub settings: Settings,
+    /// Something that went wrong but didn't stop the app.
+    pub notice: Option<String>,
+}
+
+pub fn cannot_use(folder: &Path, error: &io::Error) -> String {
+    format!("{} can't be used: {error}", folder.display())
+}
+
 /// Opens the window and returns once it's closed.
-pub fn run(started: Result<(Arc<App>, u16), String>) -> eframe::Result {
+pub fn run(started: Result<Started, String>) -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
             .with_inner_size([860.0, 540.0])
@@ -36,7 +55,7 @@ pub fn run(started: Result<(Arc<App>, u16), String>) -> eframe::Result {
                 style.spacing.button_padding = vec2(12.0, 6.0);
             });
             Ok(match started {
-                Ok((app, port)) => Box::new(Window::new(app, port)),
+                Ok(started) => Box::new(Window::new(started)),
                 Err(problem) => Box::new(Problem(problem)),
             })
         }),
@@ -88,18 +107,25 @@ struct Window {
     /// The drawn code and the link it's for.
     code: Option<(String, TextureHandle)>,
     confirm_close: bool,
+    settings: Settings,
+    notice: Option<String>,
+    /// Gets the answer from the folder dialog while it's open.
+    picking: Option<Receiver<Option<PathBuf>>>,
 }
 
 impl Window {
-    fn new(app: Arc<App>, port: u16) -> Self {
+    fn new(started: Started) -> Self {
         Self {
-            app,
-            port,
+            app: started.app,
+            port: started.port,
             addresses: network::local_addresses(),
             checked_addresses: Instant::now(),
             picked: None,
             code: None,
             confirm_close: false,
+            settings: started.settings,
+            notice: started.notice,
+            picking: None,
         }
     }
 
@@ -183,7 +209,53 @@ impl Window {
         });
     }
 
-    fn files_panel(&self, ui: &mut Ui) {
+    /// Opens the folder dialog on its own thread so files keep arriving and
+    /// the window keeps drawing behind it.
+    fn pick_folder(&mut self, ctx: &Context, frame: &eframe::Frame) {
+        let dialog = rfd::FileDialog::new()
+            .set_title("Save files in")
+            .set_directory(self.app.store().folder())
+            .set_parent(frame);
+        let (answer, picking) = mpsc::channel();
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let _ = answer.send(dialog.pick_folder());
+            ctx.request_repaint();
+        });
+        self.picking = Some(picking);
+    }
+
+    fn check_picked_folder(&mut self) {
+        let Some(picking) = &self.picking else { return };
+        match picking.try_recv() {
+            Err(TryRecvError::Empty) => return,
+            Ok(Some(folder)) => self.change_folder(folder),
+            Ok(None) | Err(TryRecvError::Disconnected) => {}
+        }
+        self.picking = None;
+    }
+
+    fn change_folder(&mut self, folder: PathBuf) {
+        let old = self.app.store();
+        if folder == old.folder() {
+            return;
+        }
+        let store = match Store::open(folder.clone()) {
+            Ok(store) => store,
+            Err(e) => {
+                self.notice = Some(cannot_use(&folder, &e));
+                return;
+            }
+        };
+        self.app.set_store(store);
+        self.notice = self
+            .settings
+            .change_folder(folder, &old)
+            .err()
+            .map(|e| format!("This folder will be forgotten when the app closes: {e}"));
+    }
+
+    fn files_panel(&mut self, ui: &mut Ui, frame: &eframe::Frame) {
         let transfers = self.app.transfers.all();
         ui.horizontal(|ui| {
             ui.heading("Files");
@@ -191,7 +263,7 @@ impl Window {
                 if ui.button("Open folder").clicked() {
                     // explorer opens on its own, there's nothing to wait for
                     let _ = Command::new("explorer")
-                        .arg(self.app.store.folder())
+                        .arg(self.app.store().folder())
                         .spawn();
                 }
                 let any_finished = transfers.iter().any(|t| t.status() != Status::Receiving);
@@ -203,12 +275,24 @@ impl Window {
                 }
             });
         });
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let button = Button::new("Change folder");
+                if ui.add_enabled(self.picking.is_none(), button).clicked() {
+                    self.pick_folder(ui.ctx(), frame);
+                }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    let folder = self.app.store().folder().display().to_string();
+                    ui.add(Label::new(format!("Saving to {folder}")).truncate());
+                });
+            });
+        });
+        if let Some(notice) = &self.notice {
+            ui.colored_label(ui.visuals().error_fg_color, notice);
+        }
+        ui.separator();
         if transfers.is_empty() {
-            ui.add_space(8.0);
-            ui.label(format!(
-                "Files you send are saved in {}",
-                self.app.store.folder().display()
-            ));
+            ui.label("Files you send from your phone show up here.");
             return;
         }
         ScrollArea::vertical().auto_shrink(false).show_rows(
@@ -262,9 +346,10 @@ impl Window {
 }
 
 impl eframe::App for Window {
-    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.refresh_addresses();
+        self.check_picked_folder();
         let margin = Frame::central_panel(ui.style()).inner_margin(20);
         Panel::left("connect")
             .exact_size(QR_SIZE + 48.0)
@@ -273,7 +358,7 @@ impl eframe::App for Window {
             .show(ui, |ui| self.connect_panel(ui));
         CentralPanel::default()
             .frame(margin)
-            .show(ui, |ui| self.files_panel(ui));
+            .show(ui, |ui| self.files_panel(ui, frame));
         self.handle_closing(&ctx);
 
         let moving = self.app.transfers.any_moving();

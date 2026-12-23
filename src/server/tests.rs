@@ -69,9 +69,7 @@ impl Pc {
     }
 
     fn partials(&self) -> usize {
-        fs::read_dir(self.folder.path().join(".partial"))
-            .unwrap()
-            .count()
+        fs::read_dir(self.folder.path().join(".partial")).map_or(0, Iterator::count)
     }
 }
 
@@ -210,4 +208,24 @@ async fn refuses_files_that_do_not_fit_on_the_disk() {
         pc.app.transfers.all()[0].status(),
         Status::Failed(_)
     ));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn changing_folder_leaves_current_uploads_where_they_are() {
+    let pc = Pc::start();
+    let id = id_of(&pc.start_upload("a.bin", 6).await);
+    pc.put(&id, 0, b"abc").await;
+
+    let other = tempfile::tempdir().unwrap();
+    pc.app
+        .set_store(Store::open(other.path().join("new")).unwrap());
+    let again = pc.start_upload("a.bin", 6).await;
+    assert_eq!(again.1["received"], 3);
+    pc.put(&id, 3, b"def").await;
+    assert_eq!(pc.saved("a.bin"), b"abcdef");
+
+    let id = id_of(&pc.start_upload("b.bin", 3).await);
+    pc.put(&id, 0, b"xyz").await;
+    let saved = fs::read(other.path().join("new").join("b.bin")).unwrap();
+    assert_eq!(saved, b"xyz");
 }

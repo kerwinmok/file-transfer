@@ -5,6 +5,8 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::watch;
 
+use crate::storage::Store;
+
 /// The phone checks in every few seconds, so this long without a word means it left.
 const PHONE_TIMEOUT: Duration = Duration::from_secs(12);
 /// A transfer that hasn't grown for this long is shown as paused.
@@ -24,6 +26,8 @@ pub struct Transfer {
     pub name: String,
     pub size: u64,
     pub modified_ms: u64,
+    /// Where this one is saved, even if another folder is picked meanwhile.
+    pub store: Arc<Store>,
     received: AtomicU64,
     updated: Mutex<Instant>,
     status: Mutex<Status>,
@@ -34,12 +38,13 @@ pub struct Transfer {
 }
 
 impl Transfer {
-    pub fn new(id: String, name: String, size: u64, modified_ms: u64) -> Self {
+    pub fn new(id: String, name: String, size: u64, modified_ms: u64, store: Arc<Store>) -> Self {
         Self {
             id,
             name,
             size,
             modified_ms,
+            store,
             received: AtomicU64::new(0),
             updated: Mutex::new(Instant::now()),
             status: Mutex::new(Status::Receiving),
