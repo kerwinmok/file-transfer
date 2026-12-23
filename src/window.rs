@@ -14,7 +14,9 @@ use eframe::egui::{
 };
 
 use crate::app::App;
+use crate::gallery::Gallery;
 use crate::network::{self, Address};
+use crate::phone::Phone;
 use crate::qr;
 use crate::security;
 use crate::settings::Settings;
@@ -44,8 +46,8 @@ pub fn cannot_use(folder: &Path, error: &io::Error) -> String {
 pub fn run(started: Result<Started, String>) -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
-            .with_inner_size([900.0, 600.0])
-            .with_min_inner_size([760.0, 560.0]),
+            .with_inner_size([940.0, 680.0])
+            .with_min_inner_size([760.0, 620.0]),
         ..Default::default()
     };
     eframe::run_native(
@@ -58,7 +60,7 @@ pub fn run(started: Result<Started, String>) -> eframe::Result {
                 style.spacing.button_padding = vec2(12.0, 6.0);
             });
             Ok(match started {
-                Ok(started) => Box::new(Window::new(started)),
+                Ok(started) => Box::new(Window::new(started, &cc.egui_ctx)),
                 Err(problem) => Box::new(Problem(problem)),
             })
         }),
@@ -100,7 +102,17 @@ impl eframe::App for Problem {
     }
 }
 
+/// How files get here.
+#[derive(Clone, Copy, PartialEq)]
+enum Way {
+    Wifi,
+    Cable,
+}
+
 struct Window {
+    way: Way,
+    phone: Phone,
+    gallery: Gallery,
     app: Arc<App>,
     port: u16,
     tunnel: Tunnel,
@@ -120,8 +132,13 @@ struct Window {
 }
 
 impl Window {
-    fn new(started: Started) -> Self {
+    fn new(started: Started, ctx: &Context) -> Self {
+        let ctx = ctx.clone();
+        let phone = Phone::start(started.app.clone(), move || ctx.request_repaint());
         Self {
+            way: Way::Wifi,
+            gallery: Gallery::new(phone.clone()),
+            phone,
             app: started.app,
             port: started.port,
             tunnel: started.tunnel,
@@ -323,6 +340,51 @@ impl Window {
             .map(|e| format!("This folder will be forgotten when the app closes: {e}"));
     }
 
+    fn open_folder_button(&self, ui: &mut Ui) {
+        if ui.button("Open folder").clicked() {
+            // explorer opens on its own, there's nothing to wait for
+            let _ = Command::new("explorer")
+                .arg(self.app.store().folder())
+                .spawn();
+        }
+    }
+
+    /// Where files are saved and a button to change it, from the right.
+    fn save_folder(&mut self, ui: &mut Ui, frame: &eframe::Frame) {
+        let button = Button::new("Change folder");
+        if ui.add_enabled(self.picking.is_none(), button).clicked() {
+            self.pick_folder(ui.ctx(), frame);
+        }
+        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+            let folder = self.app.store().folder().display().to_string();
+            ui.add(Label::new(format!("Saving to {folder}")).truncate());
+        });
+    }
+
+    fn show_notice(&self, ui: &mut Ui) {
+        if let Some(notice) = &self.notice {
+            ui.colored_label(ui.visuals().error_fg_color, notice);
+        }
+    }
+
+    /// Photos on a phone that's plugged in.
+    fn cable_page(&mut self, ui: &mut Ui, frame: &eframe::Frame) {
+        let margin = Frame::central_panel(ui.style()).inner_margin(12);
+        Panel::bottom("save").frame(margin).show(ui, |ui| {
+            self.gallery.save_bar(ui, &self.app);
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    self.open_folder_button(ui);
+                    self.save_folder(ui, frame);
+                });
+            });
+            self.show_notice(ui);
+        });
+        CentralPanel::default()
+            .frame(margin)
+            .show(ui, |ui| self.gallery.show(ui));
+    }
+
     fn files_panel(&mut self, ui: &mut Ui, frame: &eframe::Frame) {
         // files waiting for an answer come first, then the newest
         let all = self.app.transfers.all();
@@ -333,12 +395,7 @@ impl Window {
         ui.horizontal(|ui| {
             ui.heading("Files");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("Open folder").clicked() {
-                    // explorer opens on its own, there's nothing to wait for
-                    let _ = Command::new("explorer")
-                        .arg(self.app.store().folder())
-                        .spawn();
-                }
+                self.open_folder_button(ui);
                 let any_finished = transfers.iter().any(|t| !t.status().is_open());
                 if ui
                     .add_enabled(any_finished, Button::new("Clear finished"))
@@ -350,19 +407,10 @@ impl Window {
         });
         ui.horizontal(|ui| {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let button = Button::new("Change folder");
-                if ui.add_enabled(self.picking.is_none(), button).clicked() {
-                    self.pick_folder(ui.ctx(), frame);
-                }
-                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    let folder = self.app.store().folder().display().to_string();
-                    ui.add(Label::new(format!("Saving to {folder}")).truncate());
-                });
+                self.save_folder(ui, frame);
             });
         });
-        if let Some(notice) = &self.notice {
-            ui.colored_label(ui.visuals().error_fg_color, notice);
-        }
+        self.show_notice(ui);
         ui.separator();
         if transfers.is_empty() {
             ui.label("Files you send from your phone show up here.");
@@ -425,7 +473,7 @@ impl Window {
     /// Asks before closing would cut off a transfer.
     fn handle_closing(&mut self, ctx: &Context) {
         let closing = ctx.input(|input| input.viewport().close_requested());
-        if closing && !self.confirm_close && self.app.transfers.any_moving() {
+        if closing && !self.confirm_close && self.app.is_busy() {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             self.confirm_close = true;
         }
@@ -435,7 +483,7 @@ impl Window {
         let modal = Modal::new(egui::Id::unique("close")).show(ctx, |ui| {
             ui.set_width(320.0);
             ui.heading("Files are still arriving");
-            ui.label("If you close now, choose the same file on your phone next time to pick up where it stopped.");
+            ui.label("If you close now, choose the same file next time. Over wifi it picks up where it stopped.");
             ui.horizontal(|ui| {
                 let keep = ui.button("Keep receiving").clicked();
                 if ui.button("Close anyway").clicked() {
@@ -470,18 +518,36 @@ impl eframe::App for Window {
         let ctx = ui.ctx().clone();
         self.refresh_addresses();
         self.check_picked_folder();
-        let margin = Frame::central_panel(ui.style()).inner_margin(20);
-        Panel::left("connect")
-            .exact_size(QR_SIZE + 48.0)
-            .resizable(false)
-            .frame(margin)
-            .show(ui, |ui| self.connect_panel(ui));
-        CentralPanel::default()
-            .frame(margin)
-            .show(ui, |ui| self.files_panel(ui, frame));
+        self.gallery.update(&ctx);
+        Panel::top("way").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.way, Way::Wifi, "Over wifi");
+                ui.selectable_value(&mut self.way, Way::Cable, "With a cable");
+                let waiting = self.waiting;
+                if self.way == Way::Cable && waiting > 0 {
+                    let text = format!("{waiting} waiting for your OK over wifi");
+                    ui.label(RichText::new(text).color(ui.visuals().warn_fg_color));
+                }
+            });
+        });
+        self.phone.set_active(self.way == Way::Cable);
+        match self.way {
+            Way::Cable => self.cable_page(ui, frame),
+            Way::Wifi => {
+                let margin = Frame::central_panel(ui.style()).inner_margin(20);
+                Panel::left("connect")
+                    .exact_size(QR_SIZE + 48.0)
+                    .resizable(false)
+                    .frame(margin)
+                    .show(ui, |ui| self.connect_panel(ui));
+                CentralPanel::default()
+                    .frame(margin)
+                    .show(ui, |ui| self.files_panel(ui, frame));
+            }
+        }
         self.handle_closing(&ctx);
 
-        let moving = self.app.transfers.any_moving();
+        let moving = self.app.is_busy();
         ctx.request_repaint_after(Duration::from_millis(if moving { 100 } else { 500 }));
     }
 }
@@ -566,7 +632,7 @@ fn file_row(ui: &mut Ui, app: &App, transfer: &Arc<Transfer>) {
     });
 }
 
-fn good(ui: &Ui) -> Color32 {
+pub fn good(ui: &Ui) -> Color32 {
     if ui.visuals().dark_mode {
         Color32::from_rgb(0x6f, 0xce, 0x98)
     } else {
@@ -574,7 +640,7 @@ fn good(ui: &Ui) -> Color32 {
     }
 }
 
-fn format_size(bytes: u64) -> String {
+pub fn format_size(bytes: u64) -> String {
     let units = ["B", "KB", "MB", "GB", "TB"];
     let mut value = bytes as f64;
     let mut unit = 0;

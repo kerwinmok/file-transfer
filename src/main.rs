@@ -2,9 +2,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod gallery;
 mod network;
+mod phone;
+mod photo;
 mod power;
 mod qr;
+mod saved;
 mod security;
 mod server;
 mod settings;
