@@ -5,6 +5,7 @@ mod network;
 mod power;
 mod qr;
 mod server;
+mod settings;
 mod storage;
 mod transfers;
 mod window;
