@@ -29,6 +29,20 @@ nothing that already arrived is sent again. it also works after closing the page
 
 **finishing.** once all of it is there, windows checks the file for viruses, and then it moves to your folder. if a file with that name already exists, the new one becomes `name (1)`. nothing gets replaced.
 
+## with a cable
+
+plug your iphone in and choose **with a cable** at the top. instead of windows' jumble of folders, you get all your photos and videos in one place, sorted by day with the newest first.
+
+- click photos to select them. hold shift to select everything in between, or tick a day to get all of it
+- show only photos, videos or screenshots, and hide the ones you've saved before
+- they're saved in the same folder as files sent over wifi. if you like, with a folder for each month
+- a live photo is one tile, and it's saved as a picture and a short video
+- the app only reads from the phone. nothing on it is changed or deleted
+
+unlock the phone and tap **trust** or **allow** when it asks. a cable only gives access to photos and videos, not to albums or the files app. photos that are only in icloud don't show up.
+
+if some photos won't save, go to settings, apps, photos on the iphone and set **transfer to mac or pc** to **keep originals**.
+
 ## staying safe
 
 - the key changes every time the app starts, and requests without it are refused.
@@ -73,5 +87,7 @@ cargo run --release
 ```powershell
 cargo test
 ```
+
+to try the cable page without a phone, set `FILE_TRANSFER_PHONE` to a folder with pictures and use `cargo run`.
 
 to publish a release, raise the version in `Cargo.toml`, then open [the release page under actions](https://github.com/kerwinmok/file-transfer/actions/workflows/release.yml) and press **run workflow**. github runs the tests, builds the exe and publishes it. pushing a tag such as `v1.0.2` does the same.

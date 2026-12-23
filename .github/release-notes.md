@@ -5,6 +5,7 @@ windows might say it "protected your pc", because the exe isn't signed with a pa
 ## what it does
 
 - sends any kind of file from your phone to your pc over your own network, with no size limit besides your free space
+- shows the photos on an iphone that's plugged in, sorted by day, so you can pick the ones you want
 - asks you on the pc before it accepts anything, with an extra warning for programs
 - has windows check every file for viruses before it's saved
 - continues where it stopped if the connection drops (explained below)
