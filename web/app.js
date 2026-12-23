@@ -1,7 +1,10 @@
 "use strict";
 
-const PIECE = 16 * 1024 * 1024;
-const STALLED_AFTER = 20_000;
+// the public link is https and goes through cloudflare, which hands pieces over
+// only once it has all of them
+const remote = location.protocol === "https:";
+const PIECE = (remote ? 8 : 16) * 1024 * 1024;
+const STALLED_AFTER = remote ? 90_000 : 20_000;
 const CHECK_IN_EVERY = 4_000;
 
 const page = {
@@ -18,9 +21,8 @@ const page = {
 const key = new URLSearchParams(location.hash.slice(1)).get("k") ?? "";
 const device = deviceId();
 const items = [];
-let running = false;
+const sleeping = new Set();
 let expired = false;
-let wakeUp = () => {};
 
 class Rejected extends Error {
   constructor(status, body) {
@@ -55,6 +57,7 @@ function request(method, path, { body = null, json = false, signal, onProgress }
     const abort = () => xhr.abort();
     xhr.open(method, path);
     xhr.setRequestHeader("x-key", key);
+    xhr.setRequestHeader("x-device", device);
     if (json) xhr.setRequestHeader("content-type", "application/json");
     xhr.upload.onprogress = (event) => {
       stillMoving();
@@ -79,51 +82,102 @@ function request(method, path, { body = null, json = false, signal, onProgress }
   });
 }
 
-function begin(item) {
+/** Tells the PC about a file. Someone there has to accept it before it's sent. */
+function offer(item) {
   const { name, size, lastModified } = item.file;
   const modified = Math.max(0, Math.trunc(lastModified || 0));
   return request("POST", "/api/uploads", {
-    body: JSON.stringify({ device, name, size, modified }),
+    body: JSON.stringify({ name, size, modified }),
     json: true,
   });
 }
 
-/** Sends one file, picking up again after every dropped connection. */
+/** Offers every new file straight away, so they can be accepted together. */
+const offerAll = once(async () => {
+  let item;
+  while (!expired && (item = first("queued"))) {
+    try {
+      const answer = await offer(item);
+      item.id = answer.id;
+      if (item.stop.signal.aborted) withdraw(item);
+      else follow(item, answer);
+    } catch (error) {
+      if (item.stop.signal.aborted) continue;
+      if (isTemporary(error)) await pause(2_000);
+      else refused(item, error);
+    }
+  }
+});
+
+/** Asks how files are doing that are waiting for the PC. */
+const watch = once(async () => {
+  while (!expired && (first("asking") || first("checking"))) {
+    await pause(1_000);
+    try {
+      const answers = new Map((await request("GET", "/api/uploads")).map((a) => [a.id, a]));
+      for (const item of items) {
+        if (!["asking", "checking"].includes(item.state)) continue;
+        const answer = answers.get(item.id);
+        // gone when the finished list was cleared on the pc in the meantime
+        if (answer) follow(item, answer);
+        else if (item.state === "checking") show(item, "done");
+        else retry(item);
+      }
+    } catch (error) {
+      if (!isTemporary(error)) refused(first("asking") ?? first("checking"), error);
+    }
+  }
+});
+
+/** Shows what the PC said about a file, and starts sending once it's accepted. */
+function follow(item, answer) {
+  item.sent = answer.received;
+  const state = { waiting: "asking", accepted: "ready", cancelled: "declined" }[answer.state];
+  show(item, state ?? answer.state, answer.error);
+  if (item.state === "ready") sendAll();
+  if (item.state === "asking" || item.state === "checking") watch();
+}
+
+const sendAll = once(async () => {
+  let item;
+  while (!expired && (item = first("ready"))) await send(item);
+});
+
+/** Sends one accepted file, picking up again after every dropped connection. */
 async function send(item) {
   let failures = 0;
   let unsure = false; // true when the pc may have more than we know about
+  show(item, "sending");
   while (!item.stop.signal.aborted) {
     try {
-      if (!item.id) {
-        const started = await begin(item);
-        item.id = started.id;
-        if (item.stop.signal.aborted) break;
-        if (update(item, started)) return;
-      } else if (unsure) {
-        if (update(item, await request("GET", `/api/uploads/${item.id}`))) return;
+      let answer;
+      if (unsure) {
+        answer = await request("GET", `/api/uploads/${item.id}`);
+        unsure = false;
+      } else {
+        const from = item.sent;
+        answer = await request("PUT", `/api/uploads/${item.id}?offset=${from}`, {
+          body: item.file.slice(from, from + PIECE),
+          signal: item.stop.signal,
+          onProgress: (loaded) => {
+            item.sent = Math.min(from + loaded, item.file.size);
+            show(item, "sending");
+          },
+        });
+        failures = 0;
       }
-      unsure = false;
-
-      const from = item.sent;
-      const answer = await request("PUT", `/api/uploads/${item.id}?offset=${from}`, {
-        body: item.file.slice(from, from + PIECE),
-        signal: item.stop.signal,
-        onProgress: (loaded) => {
-          item.sent = Math.min(from + loaded, item.file.size);
-          show(item, "sending");
-        },
-      });
-      failures = 0;
-      if (update(item, answer)) return;
+      if (answer.state !== "accepted") return follow(item, answer);
+      item.sent = answer.received;
+      show(item, "sending");
     } catch (error) {
-      if (item.stop.signal.aborted) break;
-      if (error.status === 401) {
-        linkExpired();
-        return show(item, "failed", "Scan the new code on your PC, then choose this file again");
-      }
-      if (error.status === 404) item.id = null;
-      else if (error.status && error.status !== 409) return show(item, "failed", error.message);
-      else if (!error.status && !(await readable(item))) {
+      if (item.stop.signal.aborted) return;
+      if (error.status === 409) {
+        item.sent = error.body.received;
+      } else if (error.status === 404) {
+        return retry(item);
+      } else if (!isTemporary(error)) {
+        return refused(item, error);
+      } else if (!(await readable(item))) {
         return show(item, "failed", "Your phone couldn't read this file. Try choosing it again");
       }
       unsure = true;
@@ -132,13 +186,46 @@ async function send(item) {
       await pause(Math.min(500 * 2 ** (failures - 1), 8_000));
     }
   }
+}
+
+/** The tunnel answers with 502 and up when it can't reach the PC for a moment. */
+function isTemporary(error) {
+  return !error.status || error.status >= 502;
+}
+
+/** Handles an answer that trying again wouldn't change. */
+function refused(item, error) {
+  if (error.status === 401 || error.status === 403) linkExpired(error.body?.error);
+  const problem = expired ? "Scan the new code on your PC, then choose this file again" : error.message;
+  if (item) show(item, "failed", problem);
+}
+
+function withdraw(item) {
   if (item.id) request("DELETE", `/api/uploads/${item.id}`).catch(() => {});
 }
 
-function update(item, answer) {
-  item.sent = answer.done ? item.file.size : answer.received;
-  show(item, answer.done ? "done" : "sending");
-  return answer.done;
+function retry(item) {
+  Object.assign(item, { id: null, sent: 0 });
+  show(item, "queued");
+  offerAll();
+}
+
+function first(state) {
+  return items.find((item) => item.state === state);
+}
+
+/** Makes calls while the function is still running do nothing. */
+function once(work) {
+  let running = false;
+  return async () => {
+    if (running) return;
+    running = true;
+    try {
+      await work();
+    } finally {
+      running = false;
+    }
+  };
 }
 
 /** Phones can take access to a file away, which looks just like a network error. */
@@ -154,21 +241,18 @@ async function readable(item) {
 /** Waits, but no longer than until the phone is back online or unlocked. */
 function pause(ms) {
   return new Promise((resolve) => {
-    wakeUp = resolve;
-    setTimeout(resolve, ms);
+    const finish = () => {
+      clearTimeout(timer);
+      sleeping.delete(finish);
+      resolve();
+    };
+    const timer = setTimeout(finish, ms);
+    sleeping.add(finish);
   });
 }
 
-async function run() {
-  if (running) return;
-  running = true;
-  let next;
-  while (!expired && (next = items.find((item) => item.state === "queued"))) {
-    show(next, "sending");
-    await send(next);
-  }
-  running = false;
-  summarise();
+function wakeUp() {
+  for (const finish of [...sleeping]) finish();
 }
 
 function add(files) {
@@ -182,19 +266,17 @@ function add(files) {
     show(item, "queued");
   }
   page.hint.hidden = items.length > 0;
-  run();
+  offerAll();
 }
 
 /** The button on each row cancels it, tries it again or clears it. */
 function act(item) {
-  if (item.state === "failed") {
-    Object.assign(item, { id: null, sent: 0 });
-    show(item, "queued");
-    run();
-    return;
+  if (item.state === "failed" || item.state === "declined") return retry(item);
+  if (item.state !== "done") {
+    item.stop.abort();
+    withdraw(item);
+    wakeUp();
   }
-  item.stop.abort();
-  wakeUp();
   item.row.remove();
   items.splice(items.indexOf(item), 1);
   page.hint.hidden = items.length > 0;
@@ -205,16 +287,21 @@ function show(item, state, problem) {
   item.state = state;
   const { row, file, sent } = item;
   const detail = {
-    queued: `${size(file.size)}, waiting its turn`,
+    queued: size(file.size),
+    asking: `${size(file.size)}, waiting for you to accept it on your PC`,
+    ready: `${size(file.size)}, accepted`,
     sending: `${size(sent)} of ${size(file.size)}`,
     waiting: `Paused at ${size(sent)}, reconnecting…`,
+    checking: "Sent. Your PC is checking it…",
     done: `${size(file.size)}, saved on your PC`,
+    declined: "Declined on your PC",
     failed: problem,
   }[state];
+  const progress = file.size ? sent / file.size : 0;
   row.className = state;
-  row.querySelector("progress").value = state === "done" ? 1 : file.size ? sent / file.size : 0;
+  row.querySelector("progress").value = state === "done" ? 1 : progress;
   row.querySelector(".detail").textContent = detail;
-  const action = { done: "Clear", failed: "Try again" }[state] ?? "Cancel";
+  const action = { done: "Clear", failed: "Try again", declined: "Ask again" }[state] ?? "Cancel";
   const button = row.querySelector(".action");
   if (button.textContent !== action) {
     button.textContent = action;
@@ -239,9 +326,13 @@ function measure(total) {
   return speed.rate;
 }
 
+function isActive(item) {
+  return !["done", "declined", "failed"].includes(item.state);
+}
+
 function summarise() {
   const done = items.filter((item) => item.state === "done").length;
-  const active = items.some((item) => ["queued", "sending", "waiting"].includes(item.state));
+  const active = items.some(isActive);
   const rate = measure(items.reduce((sum, item) => sum + item.sent, 0));
   page.summary.hidden = items.length === 0;
   page.summary.textContent = !active
@@ -265,9 +356,9 @@ function connection(text, kind) {
   page.connection.className = `connection ${kind}`;
 }
 
-function linkExpired() {
+function linkExpired(reason) {
   expired = true;
-  connection("This link has expired. Scan the code on your PC again.", "bad");
+  connection(reason ?? "This link has expired. Scan the code on your PC again.", "bad");
   page.choose.hidden = true;
 }
 
@@ -277,7 +368,7 @@ async function checkIn() {
     await request("GET", "/api/hello");
     connection("Connected", "good");
   } catch (error) {
-    if (error.status === 401) return linkExpired();
+    if (error.status === 401 || error.status === 403) return linkExpired(error.body?.error);
     connection("Can't reach your PC. Is the app still open?", "bad");
   }
   setTimeout(checkIn, CHECK_IN_EVERY);
@@ -294,7 +385,7 @@ document.addEventListener("visibilitychange", () => {
 // scanning a new code while this page is open only changes the part after the #
 addEventListener("hashchange", () => location.reload());
 addEventListener("beforeunload", (event) => {
-  if (running) event.preventDefault();
+  if (items.some(isActive)) event.preventDefault();
 });
 
 checkIn();

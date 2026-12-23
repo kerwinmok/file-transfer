@@ -147,7 +147,8 @@ progress::-moz-progress-bar {
   color: var(--good);
 }
 
-.failed .detail {
+.failed .detail,
+.declined .detail {
   color: var(--bad);
 }
 
