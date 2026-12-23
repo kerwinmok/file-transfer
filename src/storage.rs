@@ -84,6 +84,29 @@ impl Store {
 
     /// Moves a complete upload to its real name without replacing anything.
     pub fn finish(&self, id: &str, name: &str, modified_ms: u64) -> io::Result<PathBuf> {
+        self.finish_in(&self.folder, id, name, modified_ms)
+    }
+
+    /// Like `finish`, but into a folder inside this one, made when needed.
+    pub fn finish_in_subfolder(
+        &self,
+        subfolder: &str,
+        id: &str,
+        name: &str,
+        modified_ms: u64,
+    ) -> io::Result<PathBuf> {
+        let folder = self.folder.join(clean_name(subfolder));
+        fs::create_dir_all(&folder)?;
+        self.finish_in(&folder, id, name, modified_ms)
+    }
+
+    fn finish_in(
+        &self,
+        folder: &Path,
+        id: &str,
+        name: &str,
+        modified_ms: u64,
+    ) -> io::Result<PathBuf> {
         let partial = self.partial_path(id);
         if modified_ms > 0 {
             let modified = UNIX_EPOCH + Duration::from_millis(modified_ms);
@@ -93,35 +116,13 @@ impl Store {
                 .open(&partial)
                 .and_then(|file| file.set_modified(modified));
         }
-        let target = self.reserve(&clean_name(name))?;
+        let target = reserve(folder, &clean_name(name))?;
         if let Err(e) = fs::rename(&partial, &target) {
             let _ = fs::remove_file(&target);
             return Err(e);
         }
         self.remove_empty_subfolder();
         Ok(target)
-    }
-
-    /// Claims a free name by creating an empty file, adding (1), (2) and so on.
-    fn reserve(&self, name: &str) -> io::Result<PathBuf> {
-        let (stem, extension) = split_extension(name);
-        let mut number = 0;
-        loop {
-            let target = self.folder.join(match number {
-                0 => name.to_string(),
-                n => format!("{stem} ({n}){extension}"),
-            });
-            match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&target)
-            {
-                Ok(_) => return Ok(target),
-                // windows reports a folder with this name as access denied
-                Err(_) if target.exists() => number += 1,
-                Err(e) => return Err(e),
-            }
-        }
     }
 
     fn remove_stale(&self) {
@@ -139,6 +140,28 @@ impl Store {
             if is_partial && age.is_some_and(|age| age > KEEP_PARTIAL) {
                 let _ = fs::remove_file(path);
             }
+        }
+    }
+}
+
+/// Claims a free name by creating an empty file, adding (1), (2) and so on.
+fn reserve(folder: &Path, name: &str) -> io::Result<PathBuf> {
+    let (stem, extension) = split_extension(name);
+    let mut number = 0;
+    loop {
+        let target = folder.join(match number {
+            0 => name.to_string(),
+            n => format!("{stem} ({n}){extension}"),
+        });
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target)
+        {
+            Ok(_) => return Ok(target),
+            // windows reports a folder with this name as access denied
+            Err(_) if target.exists() => number += 1,
+            Err(e) => return Err(e),
         }
     }
 }
