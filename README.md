@@ -73,4 +73,4 @@ cargo run --release
 cargo test
 ```
 
-pushing a tag such as `v1.0.0` makes github build the exe and publish it as a release.
+pushing a tag such as `v1.0.1` makes github build the exe and publish it as a release.
