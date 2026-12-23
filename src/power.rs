@@ -10,7 +10,7 @@ pub fn stay_awake_during_transfers(app: Arc<App>) {
     thread::spawn(move || {
         let mut awake = false;
         loop {
-            let moving = app.transfers.any_moving();
+            let moving = app.is_busy();
             if moving != awake {
                 awake = moving;
                 keep_awake(awake);

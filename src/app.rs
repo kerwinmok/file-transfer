@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -8,7 +9,7 @@ use crate::storage::Store;
 use crate::transfers::{Status, Transfer, Transfers};
 
 /// Space left alone so a big upload can't fill the disk to the last byte.
-const SPARE_SPACE: u64 = 200 * 1024 * 1024;
+pub const SPARE_SPACE: u64 = 200 * 1024 * 1024;
 
 pub const DISK_FULL: &str = "not enough free space on the pc";
 
@@ -22,6 +23,8 @@ pub struct App {
     /// Phones whose files are accepted without asking, until the app closes.
     trusted: Mutex<HashSet<String>>,
     to_check: mpsc::Sender<Arc<Transfer>>,
+    /// Set while photos are copied from a phone on a cable.
+    pub copying: AtomicBool,
 }
 
 /// Access from outside the local network, while that's turned on.
@@ -49,7 +52,13 @@ impl App {
             transfers: Transfers::default(),
             trusted: Mutex::default(),
             to_check,
+            copying: AtomicBool::new(false),
         }
+    }
+
+    /// Whether files are arriving, whichever way.
+    pub fn is_busy(&self) -> bool {
+        self.transfers.any_moving() || self.copying.load(Ordering::Relaxed)
     }
 
     /// Where newly accepted files are saved.
