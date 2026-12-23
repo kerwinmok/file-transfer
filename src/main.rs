@@ -10,24 +10,24 @@ mod storage;
 mod transfers;
 mod window;
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread;
 
 use server::App;
+use settings::Settings;
 use storage::Store;
+use window::Started;
 
 fn main() -> eframe::Result {
     window::run(start())
 }
 
-/// Starts receiving in the background and returns the port it's on.
-fn start() -> Result<(Arc<App>, u16), String> {
-    let folder = dirs::download_dir()
-        .or_else(dirs::home_dir)
-        .ok_or("No Downloads folder was found to save files in.")?
-        .join("File Transfer");
-    let store = Store::open(folder.clone())
-        .map_err(|e| format!("The folder {} can't be used: {e}", folder.display()))?;
+/// Starts receiving in the background.
+fn start() -> Result<Started, String> {
+    let mut settings = Settings::load();
+    settings.clean_up_previous();
+    let (store, notice) = open_store(&settings)?;
     let app = Arc::new(App::new(store));
 
     let listener = server::listen().map_err(|e| format!("Phones can't connect to this PC: {e}"))?;
@@ -43,5 +43,30 @@ fn start() -> Result<(Arc<App>, u16), String> {
     thread::spawn(move || runtime.block_on(server::serve(serving, listener)));
     #[cfg(debug_assertions)]
     println!("http://localhost:{port}/#k={}", app.key);
-    Ok((app, port))
+    Ok(Started {
+        app,
+        port,
+        settings,
+        notice,
+    })
+}
+
+/// Opens the folder picked last time. If it's gone, for example because it was
+/// on a usb drive, the usual one is used and the returned notice says so.
+fn open_store(settings: &Settings) -> Result<(Store, Option<String>), String> {
+    let mut notice = None;
+    if let Some(folder) = settings.folder() {
+        match Store::open(folder.into()) {
+            Ok(store) => return Ok((store, None)),
+            Err(e) => notice = Some(window::cannot_use(folder, &e)),
+        }
+    }
+    let folder = default_folder().ok_or("No Downloads folder was found to save files in.")?;
+    let store = Store::open(folder.clone()).map_err(|e| window::cannot_use(&folder, &e))?;
+    Ok((store, notice))
+}
+
+fn default_folder() -> Option<PathBuf> {
+    let parent = dirs::download_dir().or_else(dirs::home_dir)?;
+    Some(parent.join("File Transfer"))
 }
