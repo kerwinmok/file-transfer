@@ -16,6 +16,17 @@ struct Saved {
     previous: Vec<PathBuf>,
 }
 
+/// Where the app keeps what it remembers.
+pub fn folder() -> Option<PathBuf> {
+    // trying things out while developing shouldn't change the real settings
+    let name = if cfg!(debug_assertions) {
+        "File Transfer (dev)"
+    } else {
+        "File Transfer"
+    };
+    dirs::config_dir().map(|dir| dir.join(name))
+}
+
 pub struct Settings {
     file: Option<PathBuf>,
     saved: Saved,
@@ -23,13 +34,7 @@ pub struct Settings {
 
 impl Settings {
     pub fn load() -> Self {
-        // trying things out while developing shouldn't change the real settings
-        let folder = if cfg!(debug_assertions) {
-            "File Transfer (dev)"
-        } else {
-            "File Transfer"
-        };
-        Self::load_from(dirs::config_dir().map(|dir| dir.join(folder).join("settings.json")))
+        Self::load_from(folder().map(|folder| folder.join("settings.json")))
     }
 
     /// Missing or damaged settings count as not having any.
