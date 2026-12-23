@@ -5,7 +5,7 @@ send files from your phone to your pc over your own network. open the app, scan 
 - any kind of file, with no size limit besides the free space on your pc
 - picks up where it left off if the wifi drops, the phone locks or the app gets closed
 - never replaces a file that's already there
-- files are saved in `Downloads\File Transfer`
+- files are saved in `Downloads\File Transfer`, or any folder you pick with the change folder button
 
 ## run it
 
@@ -29,7 +29,9 @@ the first time you open it, windows asks about network access. allow it for the 
 ## good to know
 
 - keep the page open and the screen on while sending. phones pause uploads in the background. if that happens, open the page again and it carries on.
-- if the page or the app was closed, scan the new code and choose the same file again to continue. unfinished files are kept for 7 days.
+- if the page or the app was closed, scan the new code and choose the same file again to continue. unfinished files are kept for 7 days. this only works if the save folder is still the same.
+- changing the folder doesn't move a file that's already on its way, only the ones after it.
+- usb sticks formatted as fat32 can't hold files over 4 gb.
 - the qr code has a random key that changes every time the app starts, and uploads without it are refused.
 - files are sent over plain http, so someone else on the same network could read them in transit. don't use it on public wifi.
 
