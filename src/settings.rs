@@ -23,7 +23,13 @@ pub struct Settings {
 
 impl Settings {
     pub fn load() -> Self {
-        Self::load_from(dirs::config_dir().map(|dir| dir.join("File Transfer/settings.json")))
+        // trying things out while developing shouldn't change the real settings
+        let folder = if cfg!(debug_assertions) {
+            "File Transfer (dev)"
+        } else {
+            "File Transfer"
+        };
+        Self::load_from(dirs::config_dir().map(|dir| dir.join(folder).join("settings.json")))
     }
 
     /// Missing or damaged settings count as not having any.

@@ -6,6 +6,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use super::*;
+use crate::storage::Store;
 
 struct Pc {
     app: Arc<App>,
@@ -19,7 +20,7 @@ impl Pc {
         let app = Arc::new(App::new(Store::open(folder.path().into()).unwrap()));
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
-        tokio::spawn(serve(app.clone(), listener));
+        tokio::spawn(serve(app.clone(), listener, Door::LocalNetwork));
         Self {
             app,
             address,
@@ -31,7 +32,7 @@ impl Pc {
     async fn open(&self, key: &str, request: &str, length: usize, body: &[u8]) -> TcpStream {
         let mut stream = TcpStream::connect(self.address).await.unwrap();
         let head = format!(
-            "{request} HTTP/1.1\r\nhost: pc\r\nx-key: {key}\r\nconnection: close\r\n\
+            "{request} HTTP/1.1\r\nhost: pc\r\nx-key: {key}\r\nx-device: d\r\nconnection: close\r\n\
              content-type: application/json\r\ncontent-length: {length}\r\n\r\n"
         );
         stream.write_all(head.as_bytes()).await.unwrap();
@@ -43,8 +44,19 @@ impl Pc {
         reply(self.open(&self.app.key, request, body.len(), body).await).await
     }
 
+    /// Offers a file and accepts it, like pressing the button in the window.
     async fn start_upload(&self, name: &str, size: usize) -> (u16, serde_json::Value) {
-        let new = serde_json::json!({"device": "d", "name": name, "size": size, "modified": 0});
+        let (status, body) = self.offer(name, size).await;
+        if status != 200 {
+            return (status, body);
+        }
+        let id = body["id"].as_str().unwrap();
+        self.app.accept(&self.app.transfers.find(id, "d").unwrap());
+        self.send(&format!("GET /api/uploads/{id}"), b"").await
+    }
+
+    async fn offer(&self, name: &str, size: usize) -> (u16, serde_json::Value) {
+        let new = serde_json::json!({"name": name, "size": size, "modified": 0});
         self.send("POST /api/uploads", new.to_string().as_bytes())
             .await
     }
@@ -54,9 +66,20 @@ impl Pc {
             .await
     }
 
+    async fn wait_until_done(&self, id: &str) {
+        for _ in 0..500 {
+            match self.app.transfers.find(id, "d").unwrap().status() {
+                Status::Done(_) => return,
+                Status::Failed(problem) => panic!("{problem}"),
+                _ => tokio::time::sleep(Duration::from_millis(10)).await,
+            }
+        }
+        panic!("never finished");
+    }
+
     async fn wait_until_received(&self, id: &str, amount: u64) {
         for _ in 0..200 {
-            if self.app.transfers.find(id).unwrap().received() == amount {
+            if self.app.transfers.find(id, "d").unwrap().received() == amount {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -94,13 +117,14 @@ async fn saves_a_file_sent_in_pieces() {
     assert_eq!((status, body["received"].as_u64()), (200, Some(5)));
     assert!(!pc.folder.path().join("photo.jpg").exists());
     let (status, body) = pc.put(&id, 5, b"world").await;
-    assert_eq!((status, body["done"].as_bool()), (200, Some(true)));
+    assert_eq!((status, body["received"].as_u64()), (200, Some(10)));
+    pc.wait_until_done(&id).await;
     assert_eq!(pc.saved("photo.jpg"), b"helloworld");
     assert_eq!(pc.partials(), 0);
 
     // a phone that missed the last answer asks again instead of resending
     let (_, body) = pc.send(&format!("GET /api/uploads/{id}"), b"").await;
-    assert_eq!(body["done"], true);
+    assert_eq!(body["state"], "done");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -139,6 +163,7 @@ async fn keeps_what_arrived_before_the_connection_dropped() {
     assert_eq!(id_of(&again), id);
     assert_eq!(again.1["received"], 4);
     assert_eq!(pc.put(&id, 4, b"456789").await.0, 200);
+    pc.wait_until_done(&id).await;
     assert_eq!(pc.saved("a.bin"), b"0123456789");
 }
 
@@ -156,7 +181,8 @@ async fn newer_request_takes_over_from_a_stuck_one() {
         .await;
     pc.wait_until_received(&id, 4).await;
     let (status, body) = pc.put(&id, 4, b"456789").await;
-    assert_eq!((status, body["done"].as_bool()), (200, Some(true)));
+    assert_eq!((status, body["received"].as_u64()), (200, Some(10)));
+    pc.wait_until_done(&id).await;
     assert_eq!(pc.saved("a.bin"), b"0123456789");
     drop(stuck);
 }
@@ -172,6 +198,7 @@ async fn reports_the_right_offset_instead_of_corrupting() {
     }
     assert_eq!(pc.put(&id, 3, b"too much").await.0, 400);
     pc.put(&id, 3, b"def").await;
+    pc.wait_until_done(&id).await;
     assert_eq!(pc.saved("a.bin"), b"abcdef");
 }
 
@@ -179,7 +206,8 @@ async fn reports_the_right_offset_instead_of_corrupting() {
 async fn handles_empty_and_repeated_files() {
     let pc = Pc::start();
     for name in ["empty.txt", "empty (1).txt"] {
-        assert_eq!(pc.start_upload("empty.txt", 0).await.1["done"], true);
+        let id = id_of(&pc.start_upload("empty.txt", 0).await);
+        pc.wait_until_done(&id).await;
         assert_eq!(pc.saved(name), b"");
     }
 }
@@ -195,15 +223,15 @@ async fn cancelling_removes_the_partial_file() {
         204
     );
     assert_eq!(pc.partials(), 0);
-    assert_eq!(pc.put(&id, 3, b"def").await.0, 404);
+    assert_eq!(pc.put(&id, 3, b"def").await.1["state"], "cancelled");
     assert_eq!(pc.start_upload("a.bin", 6).await.1["received"], 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn refuses_files_that_do_not_fit_on_the_disk() {
     let pc = Pc::start();
-    let (status, _) = pc.start_upload("huge.bin", 1 << 52).await;
-    assert_eq!(status, 507);
+    let (_, body) = pc.start_upload("huge.bin", 1 << 52).await;
+    assert_eq!(body["error"], DISK_FULL);
     assert!(matches!(
         pc.app.transfers.all()[0].status(),
         Status::Failed(_)
@@ -222,10 +250,41 @@ async fn changing_folder_leaves_current_uploads_where_they_are() {
     let again = pc.start_upload("a.bin", 6).await;
     assert_eq!(again.1["received"], 3);
     pc.put(&id, 3, b"def").await;
+    pc.wait_until_done(&id).await;
     assert_eq!(pc.saved("a.bin"), b"abcdef");
 
     let id = id_of(&pc.start_upload("b.bin", 3).await);
     pc.put(&id, 0, b"xyz").await;
+    pc.wait_until_done(&id).await;
     let saved = fs::read(other.path().join("new").join("b.bin")).unwrap();
     assert_eq!(saved, b"xyz");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn receives_nothing_before_a_file_is_accepted() {
+    let pc = Pc::start();
+    let id = id_of(&pc.offer("a.bin", 3).await);
+    assert_eq!(pc.put(&id, 0, b"abc").await.1["state"], "waiting");
+    assert_eq!(fs::read_dir(pc.folder.path()).unwrap().count(), 0);
+
+    pc.app.decline(&pc.app.transfers.find(&id, "d").unwrap());
+    assert_eq!(pc.put(&id, 0, b"abc").await.1["state"], "declined");
+    assert_eq!(fs::read_dir(pc.folder.path()).unwrap().count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn trusted_phones_still_get_asked_about_programs() {
+    let pc = Pc::start();
+    assert_eq!(pc.offer("a.jpg", 3).await.1["state"], "waiting");
+    pc.app.trust("d");
+    assert_eq!(pc.offer("b.jpg", 3).await.1["state"], "accepted");
+    assert_eq!(pc.offer("b.jpg.exe", 3).await.1["state"], "waiting");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn phones_cannot_touch_each_others_files() {
+    let pc = Pc::start();
+    let id = id_of(&pc.start_upload("a.bin", 6).await);
+    assert!(pc.app.transfers.find(&id, "other").is_none());
+    assert_eq!(pc.send("GET /api/uploads", b"").await.1[0]["id"], *id);
 }

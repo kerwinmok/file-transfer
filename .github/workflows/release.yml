@@ -1,0 +1,30 @@
+# builds the exe and publishes it whenever a version tag is pushed
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - name: publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd target/release
+          sha256sum file-transfer.exe > file-transfer.exe.sha256
+          gh release create "$GITHUB_REF_NAME" \
+            file-transfer.exe file-transfer.exe.sha256 \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "file transfer $GITHUB_REF_NAME" \
+            --notes-file "$GITHUB_WORKSPACE/.github/release-notes.md"

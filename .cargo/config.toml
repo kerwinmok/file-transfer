@@ -1,3 +1,7 @@
 # use the linker that ships with rust, even if msys2 is on the path
 [target.x86_64-pc-windows-gnu]
 rustflags = ["-C", "link-self-contained=yes"]
+
+# put everything in the exe, so it runs without the visual c++ runtime
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

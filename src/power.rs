@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use crate::server::App;
+use crate::app::App;
 
 /// Stops the pc from going to sleep while files are arriving. The screen can
 /// still turn off.

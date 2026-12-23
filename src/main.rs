@@ -1,22 +1,27 @@
 // no console window next to the app
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod app;
 mod network;
 mod power;
 mod qr;
+mod security;
 mod server;
 mod settings;
 mod storage;
 mod transfers;
+mod tunnel;
 mod window;
 
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread;
 
-use server::App;
+use app::App;
+use server::Door;
 use settings::Settings;
 use storage::Store;
+use tunnel::Tunnel;
 use window::Started;
 
 fn main() -> eframe::Result {
@@ -39,13 +44,15 @@ fn start() -> Result<Started, String> {
         .map_err(|e| format!("Receiving files couldn't start: {e}"))?;
 
     power::stay_awake_during_transfers(app.clone());
+    let tunnel = Tunnel::new(app.clone(), runtime.handle().clone());
     let serving = app.clone();
-    thread::spawn(move || runtime.block_on(server::serve(serving, listener)));
+    thread::spawn(move || runtime.block_on(server::serve(serving, listener, Door::LocalNetwork)));
     #[cfg(debug_assertions)]
     println!("http://localhost:{port}/#k={}", app.key);
     Ok(Started {
         app,
         port,
+        tunnel,
         settings,
         notice,
     })
