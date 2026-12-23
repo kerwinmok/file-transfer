@@ -52,8 +52,13 @@ impl Store {
         fs4::available_space(&self.folder)
     }
 
-    fn partial_path(&self, id: &str) -> PathBuf {
+    pub fn partial_path(&self, id: &str) -> PathBuf {
         self.partial.join(format!("{id}.part"))
+    }
+
+    /// How much of an unfinished upload is already here.
+    pub fn partial_len(&self, id: &str) -> u64 {
+        fs::metadata(self.partial_path(id)).map_or(0, |partial| partial.len())
     }
 
     /// Opens an unfinished upload for adding to, along with its length so far.
@@ -146,13 +151,13 @@ fn split_extension(name: &str) -> (&str, &str) {
 }
 
 /// Turns whatever name the phone sent into one that is safe to create here.
-fn clean_name(name: &str) -> String {
+pub fn clean_name(name: &str) -> String {
     let base = name.rsplit(['/', '\\']).next().unwrap_or_default();
     let safe: String = base
         .chars()
         .map(|c| match c {
             '<' | '>' | ':' | '"' | '|' | '?' | '*' => '_',
-            c if c.is_control() => '_',
+            c if c.is_control() || is_invisible(c) => '_',
             c => c,
         })
         .collect();
@@ -171,6 +176,12 @@ fn clean_name(name: &str) -> String {
         return format!("_{stem}{extension}");
     }
     format!("{stem}{extension}")
+}
+
+/// Characters that can make a name look different from what it is, such as
+/// showing "gpj.exe" as "exe.jpg".
+fn is_invisible(c: char) -> bool {
+    matches!(c, '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
 }
 
 /// Device names windows won't allow as a file name, whatever the extension.
@@ -197,6 +208,7 @@ mod tests {
         assert_eq!(clean_name("C:\\Windows\\win.ini"), "win.ini");
         assert_eq!(clean_name("notes.txt:hidden"), "notes.txt_hidden");
         assert_eq!(clean_name("what?.pdf. . "), "what_.pdf");
+        assert_eq!(clean_name("photo\u{202e}gpj.exe"), "photo_gpj.exe");
         assert_eq!(clean_name(".."), "file");
         assert_eq!(clean_name(""), "file");
         assert_eq!(clean_name("con.txt"), "_con.txt");
