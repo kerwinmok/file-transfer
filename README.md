@@ -43,6 +43,7 @@ nothing that already arrived is sent again. it also works after closing the page
 normally the phone has to be on the same network as the pc. with this switch on, the app gets a temporary https link from cloudflare's free tunnel program, `cloudflared`, and the qr code uses that instead. the app offers to install it the first time.
 
 - the link has its own key, and only the first phone that uses it gets in
+- pieces are 8 mb here, and cloudflare only passes on complete ones. if the connection drops, the piece that was cut off is sent again
 - it turns off after 10 minutes without uploads, when you flip the switch, or when you close the app
 - files pass through cloudflare, which could technically see them. they also use your phone's data and depend on your internet speed
 - someone still has to accept the files on the pc, unless you chose always accept for that phone
