@@ -196,8 +196,7 @@ function isTemporary(error) {
 /** Handles an answer that trying again wouldn't change. */
 function refused(item, error) {
   if (error.status === 401 || error.status === 403) linkExpired(error.body?.error);
-  const problem = expired ? "Scan the new code on your PC, then choose this file again" : error.message;
-  if (item) show(item, "failed", problem);
+  if (item && !expired) show(item, "failed", error.message);
 }
 
 function withdraw(item) {
@@ -271,7 +270,7 @@ function add(files) {
 
 /** The button on each row cancels it, tries it again or clears it. */
 function act(item) {
-  if (item.state === "failed" || item.state === "declined") return retry(item);
+  if (!expired && (item.state === "failed" || item.state === "declined")) return retry(item);
   if (item.state !== "done") {
     item.stop.abort();
     withdraw(item);
@@ -301,7 +300,8 @@ function show(item, state, problem) {
   row.className = state;
   row.querySelector("progress").value = state === "done" ? 1 : progress;
   row.querySelector(".detail").textContent = detail;
-  const action = { done: "Clear", failed: "Try again", declined: "Ask again" }[state] ?? "Cancel";
+  const again = { failed: "Try again", declined: "Ask again" }[state];
+  const action = state === "done" || (again && expired) ? "Clear" : (again ?? "Cancel");
   const button = row.querySelector(".action");
   if (button.textContent !== action) {
     button.textContent = action;
@@ -360,6 +360,20 @@ function linkExpired(reason) {
   expired = true;
   connection(reason ?? "This link has expired. Scan the code on your PC again.", "bad");
   page.choose.hidden = true;
+  for (const item of items) giveUp(item);
+  wakeUp();
+}
+
+/** Files on an old link can't go anywhere, so none should look like they're waiting. */
+function giveUp(item) {
+  if (item.state === "done") return;
+  if (item.state === "declined") return show(item, "declined");
+  item.stop.abort();
+  const problem =
+    item.state === "checking"
+      ? "Sent, but the link expired. Look on your PC to see if it was saved"
+      : "Scan the new code on your PC, then choose this file again";
+  show(item, "failed", problem);
 }
 
 async function checkIn() {
