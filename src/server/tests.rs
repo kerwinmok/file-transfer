@@ -35,8 +35,9 @@ impl Pc {
             "{request} HTTP/1.1\r\nhost: pc\r\nx-key: {key}\r\nx-device: d\r\nconnection: close\r\n\
              content-type: application/json\r\ncontent-length: {length}\r\n\r\n"
         );
-        stream.write_all(head.as_bytes()).await.unwrap();
-        stream.write_all(body).await.unwrap();
+        // in one go, because closing on a body that arrives late loses the answer
+        let whole = [head.as_bytes(), body].concat();
+        stream.write_all(&whole).await.unwrap();
         stream
     }
 
@@ -67,7 +68,8 @@ impl Pc {
     }
 
     async fn wait_until_done(&self, id: &str) {
-        for _ in 0..500 {
+        // the antivirus can take several seconds on a busy pc
+        for _ in 0..6000 {
             match self.app.transfers.find(id, "d").unwrap().status() {
                 Status::Done(_) => return,
                 Status::Failed(problem) => panic!("{problem}"),
