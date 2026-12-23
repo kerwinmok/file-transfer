@@ -113,7 +113,6 @@ impl Connection {
     fn open(id: &str) -> windows::core::Result<Self> {
         let about_us: IPortableDeviceValues = create(&PortableDeviceValues)?;
         let device: IPortableDevice = create(&PortableDeviceFTM)?;
-        let keys: IPortableDeviceKeyCollection = create(&PortableDeviceKeyCollection)?;
         // SAFETY: only passes values that live until the call is over
         unsafe {
             about_us.SetStringValue(&WPD_CLIENT_NAME, &HSTRING::from("File Transfer"))?;
@@ -127,6 +126,14 @@ impl Connection {
             // reading is all it asks for, so nothing on the phone can change
             about_us.SetUnsignedIntegerValue(&WPD_CLIENT_DESIRED_ACCESS, GENERIC_READ.0)?;
             device.Open(&HSTRING::from(id), &about_us)?;
+        }
+        Self::with(device)
+    }
+
+    fn with(device: IPortableDevice) -> windows::core::Result<Self> {
+        let keys: IPortableDeviceKeyCollection = create(&PortableDeviceKeyCollection)?;
+        // SAFETY: the device is open, and the keys are constants
+        unsafe {
             for key in [
                 &WPD_OBJECT_CONTENT_TYPE,
                 &WPD_OBJECT_ORIGINAL_FILE_NAME,
@@ -310,6 +317,9 @@ impl Read for Stream {
         Ok(count as usize)
     }
 }
+
+#[cfg(test)]
+mod stand_in;
 
 #[cfg(test)]
 mod tests {

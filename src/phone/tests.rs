@@ -26,7 +26,7 @@ fn plug_in(dir: &Path) -> (Phone, Arc<App>) {
     (phone, app)
 }
 
-fn wait_for(phone: &Phone, what: impl Fn(&Shared) -> bool) {
+pub fn wait_for(phone: &Phone, what: impl Fn(&Shared) -> bool) {
     let start = Instant::now();
     while !what(&phone.lock()) {
         assert!(start.elapsed() < Duration::from_secs(30), "took too long");
@@ -34,7 +34,7 @@ fn wait_for(phone: &Phone, what: impl Fn(&Shared) -> bool) {
     }
 }
 
-fn save_all(phone: &Phone, app: &App, by_month: bool) -> Outcome {
+pub fn save_all(phone: &Phone, app: &App, by_month: bool) -> Outcome {
     let files = phone.lock().photos.clone();
     phone.save(Job {
         files,
