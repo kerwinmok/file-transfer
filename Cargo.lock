@@ -656,6 +656,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "windows",
+ "windows-core",
  "windows-sys 0.101.0",
 ]
 
