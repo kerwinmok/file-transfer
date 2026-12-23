@@ -4,6 +4,7 @@
 mod network;
 mod power;
 mod qr;
+mod security;
 mod server;
 mod settings;
 mod storage;
