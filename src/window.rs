@@ -10,12 +10,13 @@ use std::time::{Duration, Instant};
 use eframe::egui::{
     self, Align, Button, CentralPanel, Color32, ComboBox, Context, FontData, FontDefinitions,
     FontFamily, Frame, Image, Label, Layout, Modal, Panel, ProgressBar, RichText, ScrollArea,
-    TextureHandle, TextureOptions, Ui, ViewportBuilder, ViewportCommand, vec2,
+    TextureHandle, TextureOptions, Ui, UserAttentionType, ViewportBuilder, ViewportCommand, vec2,
 };
 
+use crate::app::App;
 use crate::network::{self, Address};
 use crate::qr;
-use crate::server::App;
+use crate::security;
 use crate::settings::Settings;
 use crate::storage::Store;
 use crate::transfers::{Status, Transfer};
@@ -41,8 +42,8 @@ pub fn cannot_use(folder: &Path, error: &io::Error) -> String {
 pub fn run(started: Result<Started, String>) -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
-            .with_inner_size([860.0, 540.0])
-            .with_min_inner_size([680.0, 500.0]),
+            .with_inner_size([900.0, 600.0])
+            .with_min_inner_size([760.0, 560.0]),
         ..Default::default()
     };
     eframe::run_native(
@@ -107,6 +108,8 @@ struct Window {
     /// The drawn code and the link it's for.
     code: Option<(String, TextureHandle)>,
     confirm_close: bool,
+    /// How many files were waiting last time, to notice new ones.
+    waiting: usize,
     settings: Settings,
     notice: Option<String>,
     /// Gets the answer from the folder dialog while it's open.
@@ -123,6 +126,7 @@ impl Window {
             picked: None,
             code: None,
             confirm_close: false,
+            waiting: 0,
             settings: started.settings,
             notice: started.notice,
             picking: None,
@@ -256,7 +260,12 @@ impl Window {
     }
 
     fn files_panel(&mut self, ui: &mut Ui, frame: &eframe::Frame) {
-        let transfers = self.app.transfers.all();
+        // files waiting for an answer come first, then the newest
+        let all = self.app.transfers.all();
+        let (mut transfers, others): (Vec<_>, Vec<_>) =
+            all.into_iter().partition(|t| t.status() == Status::Waiting);
+        let waiting = transfers.len();
+        transfers.extend(others.into_iter().rev());
         ui.horizontal(|ui| {
             ui.heading("Files");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -266,7 +275,7 @@ impl Window {
                         .arg(self.app.store().folder())
                         .spawn();
                 }
-                let any_finished = transfers.iter().any(|t| t.status() != Status::Receiving);
+                let any_finished = transfers.iter().any(|t| !t.status().is_open());
                 if ui
                     .add_enabled(any_finished, Button::new("Clear finished"))
                     .clicked()
@@ -295,25 +304,58 @@ impl Window {
             ui.label("Files you send from your phone show up here.");
             return;
         }
+        if waiting > 0 {
+            self.approval_bar(ui, &transfers[..waiting]);
+        }
         ScrollArea::vertical().auto_shrink(false).show_rows(
             ui,
             ROW_HEIGHT,
             transfers.len(),
             |ui, visible| {
-                for transfer in transfers
-                    .iter()
-                    .rev()
-                    .skip(visible.start)
-                    .take(visible.len())
-                {
+                for transfer in transfers.iter().skip(visible.start).take(visible.len()) {
                     let size = vec2(ui.available_width(), ROW_HEIGHT);
                     ui.allocate_ui_with_layout(size, Layout::top_down(Align::Min), |ui| {
                         ui.set_min_size(size);
-                        file_row(ui, transfer);
+                        file_row(ui, &self.app, transfer);
                     });
                 }
             },
         );
+    }
+
+    /// Answers for every waiting file at once. Programs need their own answer.
+    fn approval_bar(&self, ui: &mut Ui, waiting: &[Arc<Transfer>]) {
+        let (programs, files): (Vec<_>, Vec<_>) = waiting
+            .iter()
+            .partition(|t| security::is_program(&t.offer.name));
+        let count = match waiting.len() {
+            1 => "1 file is waiting for your OK".to_string(),
+            n => format!("{n} files are waiting for your OK"),
+        };
+        ui.label(RichText::new(count).strong());
+        ui.horizontal(|ui| {
+            ui.add_enabled_ui(!files.is_empty(), |ui| {
+                if ui.button("Accept all").clicked() {
+                    files.iter().for_each(|t| self.app.accept(t));
+                }
+                let always = ui.button("Always accept from this phone").on_hover_text(
+                    "Until you close the app. You'll still be asked about programs.",
+                );
+                if always.clicked() {
+                    for transfer in &files {
+                        self.app.trust(&transfer.offer.device);
+                        self.app.accept(transfer);
+                    }
+                }
+            });
+            if ui.button("Decline all").clicked() {
+                waiting.iter().for_each(|t| self.app.decline(t));
+            }
+        });
+        if !programs.is_empty() {
+            ui.label("Programs aren't included in Accept all. Answer those one by one.");
+        }
+        ui.separator();
     }
 
     /// Asks before closing would cut off a transfer.
@@ -346,6 +388,20 @@ impl Window {
 }
 
 impl eframe::App for Window {
+    /// Flashes the taskbar when new files need an answer, even while minimized.
+    fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        let transfers = self.app.transfers.all();
+        let waiting = transfers
+            .iter()
+            .filter(|t| t.status() == Status::Waiting)
+            .count();
+        if waiting > self.waiting && !ctx.input(|input| input.focused) {
+            let attention = UserAttentionType::Informational;
+            ctx.send_viewport_cmd(ViewportCommand::RequestUserAttention(attention));
+        }
+        self.waiting = waiting;
+    }
+
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.refresh_addresses();
@@ -370,44 +426,70 @@ fn describe(address: &Address) -> String {
     format!("{} ({})", address.ip, address.name)
 }
 
-fn file_row(ui: &mut Ui, transfer: &Transfer) {
-    let (received, size) = (transfer.received(), transfer.size);
-    let (detail, color) = match transfer.status() {
+fn file_row(ui: &mut Ui, app: &App, transfer: &Arc<Transfer>) {
+    let (received, size) = (transfer.received(), transfer.offer.size);
+    let (name, status) = (&transfer.offer.name, transfer.status());
+    // the saved name can differ from the original when it was already taken
+    let saved_as = match &status {
+        Status::Done(path) => path.file_name().map(|name| name.to_string_lossy()),
+        _ => None,
+    };
+    let saved_as = saved_as.map(|name| name.into_owned());
+    let title = saved_as.as_deref().unwrap_or(name);
+    if status == Status::Waiting {
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("Decline").clicked() {
+                    app.decline(transfer);
+                }
+                if ui.button("Accept").clicked() {
+                    app.accept(transfer);
+                }
+                ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                    ui.add(Label::new(RichText::new(title).strong()).truncate());
+                    if security::is_program(name) {
+                        let warning = "This is a program. Only accept it if you know what it is.";
+                        let text = RichText::new(warning).color(ui.visuals().warn_fg_color);
+                        ui.add(Label::new(text).truncate());
+                    } else {
+                        ui.add(Label::new(format_size(size)).truncate());
+                    }
+                });
+            });
+        });
+        return;
+    }
+
+    let weak = ui.visuals().weak_text_color();
+    let text = ui.visuals().text_color();
+    let (detail, color) = match status {
         Status::Done(_) => (format!("{}, saved", format_size(size)), good(ui)),
-        Status::Cancelled => ("Cancelled".into(), ui.visuals().weak_text_color()),
+        Status::Cancelled => ("Cancelled on the phone".into(), weak),
+        Status::Declined => ("Declined".into(), weak),
         Status::Failed(problem) => (problem, ui.visuals().error_fg_color),
-        Status::Receiving => {
+        Status::Checking => ("Windows is checking this file…".into(), text),
+        Status::Waiting | Status::Receiving => {
             let paused = if transfer.is_moving() {
                 ""
             } else {
                 "Paused at "
             };
-            let text = format!("{paused}{} of {}", format_size(received), format_size(size));
-            (text, ui.visuals().text_color())
+            let progress = format!("{paused}{} of {}", format_size(received), format_size(size));
+            (progress, text)
         }
     };
-    // the saved name can differ from the original when it was already taken
-    let name = match transfer.status() {
-        Status::Done(path) => path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned()),
-        _ => None,
-    };
-    let name = name.unwrap_or_else(|| transfer.name.clone());
-    ui.add(Label::new(RichText::new(name).strong()).truncate());
-    if transfer.status() == Status::Receiving {
-        ui.horizontal(|ui| {
+    ui.add(Label::new(RichText::new(title).strong()).truncate());
+    ui.horizontal(|ui| {
+        if transfer.status() == Status::Receiving {
             let fraction = received as f32 / size.max(1) as f32;
             ui.add(
                 ProgressBar::new(fraction)
                     .desired_width(ui.available_width() * 0.45)
                     .desired_height(8.0),
             );
-            ui.add(Label::new(RichText::new(detail).color(color)).truncate());
-        });
-    } else {
+        }
         ui.add(Label::new(RichText::new(detail).color(color)).truncate());
-    }
+    });
 }
 
 fn good(ui: &Ui) -> Color32 {
